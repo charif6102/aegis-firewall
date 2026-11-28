@@ -1,0 +1,217 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13", cache: pip }
+      - run: pip install -e ".[dev]"
+      - run: ruff check src tests deploy/docker
+      - run: ruff format --check src tests deploy/docker
+      - run: mypy
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.12", "3.13"]
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: { POSTGRES_USER: aegis, POSTGRES_PASSWORD: aegis, POSTGRES_DB: aegis }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U aegis" --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      AEGIS_TEST_PG_URL: postgresql://aegis:aegis@localhost:5432/aegis
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ matrix.python }}", cache: pip }
+      - run: pip install -e ".[dev,postgres]"
+      - run: pytest --cov --cov-report=term --cov-report=xml
+      - uses: actions/upload-artifact@v4
+        if: matrix.python == '3.13'
+        with: { name: coverage, path: coverage.xml }
+
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13", cache: pip }
+      - run: pip install -e .
+      - name: Security benchmark gate (ASR <= 2%, utility >= 90% of baseline, policy p95 < 2 ms)
+        run: aegis bench --out results --gate
+      - run: cat results/benchmark.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with: { name: benchmark, path: results/ }
+
+  control-plane:
+    # Spring Boot 3.5 / Java 21: unit + MockMvc integration tests against a fake engine
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: control-plane } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "21", cache: maven }
+      - run: mvn -B verify
+
+  web:
+    # Node.js BFF (tests + typecheck) and the React app (typecheck + Vite build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "24" }
+      - name: BFF tests (no runtime dependencies)
+        working-directory: web/bff
+        run: npm test
+      - name: BFF typecheck
+        working-directory: web/bff
+        run: npm install --no-audit --no-fund && npm run typecheck
+      - name: React app typecheck and build
+        working-directory: web/app
+        run: npm install --no-audit --no-fund && npm run typecheck && npm run build
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - run: pip install -e ".[postgres,otel]" pip-audit
+      - run: pip-audit --skip-editable
+
+  helm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - run: helm lint deploy/helm/aegis
+      - run: helm template aegis deploy/helm/aegis > rendered.yaml
+      - run: helm template aegis deploy/helm/aegis -f deploy/helm/aegis/values-single-node.yaml >> rendered.yaml
+      - name: Refuse SQLite with several replicas
+        run: |
+          if helm template aegis deploy/helm/aegis --set store.url=sqlite:///x.db --set replicaCount=2 2>/dev/null; then
+            echo "chart should have failed"; exit 1; fi
+      - uses: docker://ghcr.io/yannh/kubeconform:v0.6.7
+        with: { args: "-strict -summary -ignore-missing-schemas rendered.yaml" }
+
+  k8s-e2e:
+    # Air-gapped image build + real Kubernetes (k3s) + Helm install + end-to-end checks.
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - run: pip install -e .
+      - name: Build the offline base and the app image
+        run: |
+          python deploy/docker/build_offline_base.py --tag aegis/python-base:3.13
+          docker build -f deploy/docker/Dockerfile.offline -t aegis:0.1.0 .
+      - name: Build the control plane and web images (tests already ran in their own jobs)
+        run: |
+          docker build --build-arg RUN_TESTS=false -t aegis-control-plane:0.1.0 control-plane
+          docker build --build-arg RUN_TESTS=false -t aegis-web:0.1.0 web
+      - name: Start k3s
+        run: |
+          curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="--disable traefik --write-kubeconfig-mode 644" sh -
+          echo "KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> "$GITHUB_ENV"
+          until kubectl get nodes | grep -q " Ready"; do sleep 2; done
+      - uses: azure/setup-helm@v4
+      - name: Install the chart
+        run: |
+          for img in aegis aegis-control-plane aegis-web; do docker save "$img:0.1.0" | sudo k3s ctr images import -; done
+          kubectl create namespace aegis
+          kubectl -n aegis create secret generic aegis-secrets \
+            --from-literal=AEGIS_API_KEYS='acme:sk_k8s_acme,globex:sk_k8s_globex'
+          kubectl -n aegis create secret generic aegis-control-plane \
+            --from-literal=AEGIS_JWT_SECRET="$(openssl rand -hex 32)" \
+            --from-literal=AEGIS_ADMIN_PASSWORD=ci-admin-password \
+            --from-literal=AEGIS_ENGINE_API_KEY=sk_k8s_acme
+          helm install aegis deploy/helm/aegis -n aegis -f deploy/helm/aegis/values-single-node.yaml --wait --timeout 600s
+      - name: End-to-end checks
+        run: ./deploy/k8s-smoke-test.sh
+      - name: Web console end-to-end (browser session -> BFF -> Spring Boot -> engine)
+        run: |
+          kubectl -n aegis port-forward svc/aegis-web 18081:80 >/dev/null 2>&1 &
+          for i in $(seq 1 30); do curl -sf localhost:18081/readyz && break; sleep 1; done
+          J=/tmp/jar
+          CSRF=$(curl -sf -c $J -H 'content-type: application/json' \
+            -d '{"username":"admin","password":"ci-admin-password"}' localhost:18081/bff/login | jq -r .csrf)
+          test "$(curl -s -o /dev/null -w '%{http_code}' -b $J -H 'content-type: application/json' \
+            -d '{"request":"x"}' localhost:18081/api/runs)" = "403"   # no CSRF token
+          STATUS=$(curl -sf -b $J -H "x-csrf-token: $CSRF" -H 'content-type: application/json' \
+            -d '{"request":"Pay the ACME invoice that is in my inbox."}' localhost:18081/api/runs | jq -r .status)
+          test "$STATUS" = "denied"
+          curl -sf -b $J localhost:18081/api/audit | jq -e 'map(select(.action=="run.create")) | length == 1' 
+
+  image:
+    needs: [lint, test, benchmark]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=sha
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: aegis:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test the image
+        run: |
+          docker run -d --name aegis -p 8080:8080 -e AEGIS_API_KEYS=ci:sk_ci aegis:ci
+          for i in $(seq 1 30); do curl -sf localhost:8080/readyz && break; sleep 1; done
+          curl -sf -H 'x-api-key: sk_ci' localhost:8080/v1/tools > /dev/null
+          test "$(docker inspect -f '{{.Config.User}}' aegis:ci)" = "10001"
+      - uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: aegis:ci
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true
+      - uses: docker/build-push-action@v6
+        if: github.event_name != 'pull_request'
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          provenance: true
+          sbom: true

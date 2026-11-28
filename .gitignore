@@ -1,0 +1,25 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+*.db
+*.db-wal
+*.db-shm
+dist/
+build/
+*.egg-info/
+build-*.log
+diagnose.txt
+Dockerfile.skiptests
+
+# local secrets and run output: never commit
+.aegis-keys.txt
+*.log
+node_modules/
+control-plane/target/
+control-plane/data/
+.env

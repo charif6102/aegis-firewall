@@ -1,0 +1,32 @@
+# Single-node / edge install: SQLite on a persistent volume, one replica, offline image.
+#   helm install aegis deploy/helm/aegis -f deploy/helm/aegis/values-single-node.yaml
+replicaCount: 1
+image:
+  repository: aegis
+  tag: "0.1.0"
+  pullPolicy: Never          # image imported into the node (air-gapped)
+store:
+  url: sqlite:////data/aegis.db
+persistence:
+  enabled: true
+  size: 1Gi
+autoscaling:
+  enabled: false
+podDisruptionBudget:
+  enabled: false
+config:
+  planner: simulator          # offline demo planner; set provider specs for real models
+  resumeOnStart: true         # safe with one replica
+controlPlane:
+  enabled: true
+  image:
+    repository: aegis-control-plane
+    tag: "0.1.0"
+    pullPolicy: Never
+web:
+  enabled: true
+  image:
+    repository: aegis-web
+    tag: "0.1.0"
+    pullPolicy: Never
+  cookieSecure: false       # the local install is reached over http through kubectl port-forward

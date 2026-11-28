@@ -1,0 +1,128 @@
+{{- $sqlite := hasPrefix "sqlite" .Values.store.url }}
+{{- if and $sqlite (gt (int .Values.replicaCount) 1) }}
+{{- fail "store.url is SQLite: SQLite cannot be shared between replicas. Use Postgres or set replicaCount=1." }}
+{{- end }}
+{{- if and $sqlite .Values.autoscaling.enabled }}
+{{- fail "store.url is SQLite: disable autoscaling (it would add replicas) or use Postgres." }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "aegis.fullname" . }}
+  labels: {{- include "aegis.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  strategy:
+    {{- if $sqlite }}
+    type: Recreate   # never two pods on one SQLite file
+    {{- else }}
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+    {{- end }}
+  selector:
+    matchLabels: {{- include "aegis.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "aegis.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/policies: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: /metrics
+        {{- with .Values.podAnnotations }}{{ toYaml . | nindent 8 }}{{- end }}
+    spec:
+      serviceAccountName: {{ include "aegis.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: aegis
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve", "--host", "0.0.0.0", "--port", "8080"]
+          ports:
+            - { name: http, containerPort: 8080, protocol: TCP }
+          env:
+            - { name: AEGIS_POLICY_PATH, value: /app/policies }
+            - { name: AEGIS_PLANNER, value: {{ .Values.config.planner | quote }} }
+            - { name: AEGIS_QUARANTINE, value: {{ .Values.config.quarantine | quote }} }
+            - { name: AEGIS_TOOLS, value: {{ .Values.config.tools | quote }} }
+            - { name: AEGIS_LISTS, value: {{ .Values.config.lists | quote }} }
+            - { name: AEGIS_RATE_LIMIT_RPS, value: {{ .Values.config.rateLimitRps | quote }} }
+            - { name: AEGIS_RATE_LIMIT_BURST, value: {{ .Values.config.rateLimitBurst | quote }} }
+            - { name: AEGIS_LOG_LEVEL, value: {{ .Values.config.logLevel | quote }} }
+            - { name: AEGIS_MCP_ALLOWED_HOSTS, value: {{ .Values.config.mcpAllowedHosts | quote }} }
+            - { name: AEGIS_RESUME_ON_START, value: {{ .Values.config.resumeOnStart | quote }} }
+            {{- if .Values.config.otelEndpoint }}
+            - { name: OTEL_EXPORTER_OTLP_ENDPOINT, value: {{ .Values.config.otelEndpoint | quote }} }
+            - { name: OTEL_SERVICE_NAME, value: aegis }
+            {{- end }}
+            {{- if .Values.store.url }}
+            - { name: AEGIS_STORE_URL, value: {{ .Values.store.url | quote }} }
+            {{- else }}
+            - name: AEGIS_STORE_URL
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.store.existingSecret }}, key: {{ .Values.store.urlKey }} }
+            {{- end }}
+          envFrom:
+            - secretRef: { name: {{ .Values.secrets.existingSecret }}, optional: true }
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            failureThreshold: 3
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 2
+            failureThreshold: 30
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: policies, mountPath: /app/policies, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+            - { name: data, mountPath: /data }
+      volumes:
+        - name: policies
+          configMap: { name: {{ include "aegis.fullname" . }}-policies }
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim: { claimName: {{ include "aegis.fullname" . }}-data }
+          {{- else }}
+          emptyDir: { sizeLimit: 512Mi }
+          {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- range . }}
+        - {{ toYaml . | nindent 10 | trim }}
+          labelSelector:
+            matchLabels: {{- include "aegis.selectorLabels" $ | nindent 14 }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}

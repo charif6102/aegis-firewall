@@ -1,0 +1,7 @@
+apiVersion: v2
+name: aegis
+description: Aegis agent firewall - security and reliability runtime for LLM agents
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords: [llm, agents, security, prompt-injection, mcp]

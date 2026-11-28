@@ -1,0 +1,5 @@
+# Ablation policy: no rules, only the built-in invariant
+# (untrusted data in a tool's sensitive arguments is denied).
+version: 1
+name: minimal
+rules: []

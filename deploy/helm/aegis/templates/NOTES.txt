@@ -1,0 +1,21 @@
+Aegis {{ .Chart.AppVersion }} is deployed as {{ include "aegis.fullname" . }}.
+
+1. Create the secret if you have not:
+   kubectl create secret generic {{ .Values.secrets.existingSecret }} \
+     --from-literal=AEGIS_STORE_URL='postgresql://user:pass@host:5432/aegis' \
+     --from-literal=AEGIS_API_KEYS='acme:sk_live_...' \
+     --from-literal=ANTHROPIC_API_KEY='...'
+
+2. Try it:
+   kubectl port-forward svc/{{ include "aegis.fullname" . }} 8080:{{ .Values.service.port }}
+   curl -s localhost:8080/readyz
+   curl -s -H 'authorization: Bearer sk_live_...' localhost:8080/v1/tools
+
+3. Policies live in the ConfigMap {{ include "aegis.fullname" . }}-policies; `helm upgrade` rolls the pods.
+{{- if .Values.web.enabled }}
+
+4. Web console (React + Node.js BFF -> Spring Boot control plane -> engine):
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "aegis.web.fullname" . }} 3000:{{ .Values.web.service.port }}
+   open http://localhost:3000 and sign in as "{{ .Values.controlPlane.adminUsername }}"
+   (password: AEGIS_ADMIN_PASSWORD in the secret {{ .Values.controlPlane.existingSecret }})
+{{- end }}

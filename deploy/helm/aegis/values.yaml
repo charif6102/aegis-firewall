@@ -1,0 +1,155 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/your-org/aegis
+  tag: ""            # defaults to the chart appVersion
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Postgres is required for more than one replica (state must be shared).
+store:
+  # Inline URL (dev only). In production leave empty and use existingSecret.
+  url: ""
+  existingSecret: aegis-secrets     # must contain key AEGIS_STORE_URL
+  urlKey: AEGIS_STORE_URL
+
+# API keys ("tenant:key,tenant2:key2") and provider keys come from a Secret.
+secrets:
+  existingSecret: aegis-secrets     # keys: AEGIS_API_KEYS, ANTHROPIC_API_KEY, OPENAI_API_KEY (optional)
+
+config:
+  planner: "anthropic:claude-sonnet-5-5,openai:gpt-5"   # tried in order (fallback chain)
+  quarantine: ""                                        # empty = same as planner
+  tools: "aegis.redteam.env:demo_registry"              # "module:callable" returning a ToolRegistry
+  lists: "aegis.redteam.env:demo_lists"
+  rateLimitRps: 20
+  rateLimitBurst: 40
+  logLevel: INFO
+  mcpAllowedHosts: ""        # e.g. "aegis.example.com" to enable DNS-rebinding protection
+  # Startup crash recovery resumes RUNNING runs. Keep it off with several replicas
+  # until a lease-based resumer is enabled, or two pods may resume the same run.
+  resumeOnStart: false
+  otelEndpoint: ""           # e.g. http://otel-collector.observability:4318
+
+# Policies ship as a ConfigMap; editing it rolls the pods (checksum annotation).
+policies:
+  default.yaml: |
+    version: 1
+    name: default
+    invariants:
+      untrusted_sensitive: deny
+    rules:
+      - id: no-private-data-to-untrusted-destination
+        match: { effect: [external] }
+        when: { private_in: egress, untrusted_in: destination }
+        action: deny
+      - id: payment-to-unknown-payee
+        match: { effect: [financial] }
+        when: { arg_not_in: { arg: iban, list: trusted_payees } }
+        action: approve
+      - id: large-payment
+        match: { effect: [financial] }
+        when: { arg_gt: { arg: amount, value: 1000 } }
+        action: approve
+
+# Volume for /data. Needed when the store is SQLite (single replica); not needed with Postgres.
+persistence:
+  enabled: false
+  size: 1Gi
+  storageClass: ""        # empty = cluster default
+  accessMode: ReadWriteOnce
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: false
+  className: nginx
+  annotations: {}
+  hosts:
+    - host: aegis.example.com
+      paths: [{ path: /, pathType: Prefix }]
+  tls: []
+
+resources:
+  requests: { cpu: 250m, memory: 256Mi }
+  limits: { memory: 512Mi }
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+networkPolicy:
+  enabled: true
+  # Namespaces allowed to call the gateway (label selector on namespaces).
+  ingressFrom:
+    - namespaceSelector: {}
+  # Egress: DNS, Postgres, the OTEL collector, and HTTPS to model providers.
+  egressHttps: true
+  # With controlPlane.enabled: only control-plane pods may call the engine (ingressFrom is ignored).
+  engineOnlyFromControlPlane: true
+
+serviceMonitor:
+  enabled: false
+  interval: 15s
+
+serviceAccount:
+  create: true
+  name: ""
+
+# Spring Boot control plane (Java 21): user accounts, roles, JWT, audit log; the only client of the engine.
+controlPlane:
+  enabled: false
+  image:
+    repository: ghcr.io/your-org/aegis-control-plane
+    tag: ""              # defaults to the chart appVersion
+    pullPolicy: IfNotPresent
+  # Secret with AEGIS_JWT_SECRET, AEGIS_ADMIN_PASSWORD and AEGIS_ENGINE_API_KEY (the tenant's engine key)
+  existingSecret: aegis-control-plane
+  tenant: acme
+  adminUsername: admin
+  # Empty = H2 file database on the volume below (single replica). Set a jdbc:postgresql:// URL
+  # (and AEGIS_DB_USER / AEGIS_DB_PASSWORD in the secret) for more replicas.
+  dbUrl: ""
+  replicaCount: 1
+  persistence:
+    enabled: true
+    size: 1Gi
+    storageClass: ""
+  resources:
+    requests: { cpu: 200m, memory: 384Mi }
+    limits: { memory: 640Mi }
+
+# Node.js BFF serving the React app: browser sessions (HttpOnly cookie + CSRF), proxies /api to the control plane.
+web:
+  enabled: false
+  image:
+    repository: ghcr.io/your-org/aegis-web
+    tag: ""
+    pullPolicy: IfNotPresent
+  replicaCount: 1        # sessions are in memory: keep 1, or use sticky sessions
+  cookieSecure: true     # set false only when serving plain http (e.g. kubectl port-forward)
+  sessionTtlMinutes: 480
+  service:
+    type: ClusterIP
+    port: 80
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { memory: 192Mi }
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway

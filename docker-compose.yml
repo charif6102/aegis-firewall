@@ -1,0 +1,57 @@
+# Local stack: Aegis + Postgres + OpenTelemetry Collector + Jaeger (traces) + Prometheus (metrics).
+#   docker compose up --build
+#   Aegis API     http://localhost:8080   (API key: dev:sk_local_dev)
+#   Jaeger UI     http://localhost:16686
+#   Prometheus    http://localhost:9090
+services:
+  aegis:
+    build: .
+    image: aegis:local
+    ports: ["8080:8080"]
+    environment:
+      AEGIS_STORE_URL: postgresql://aegis:aegis@postgres:5432/aegis
+      AEGIS_API_KEYS: dev:sk_local_dev
+      AEGIS_PLANNER: ${AEGIS_PLANNER:-simulator}
+      AEGIS_QUARANTINE: ${AEGIS_QUARANTINE:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_SERVICE_NAME: aegis
+    depends_on:
+      postgres: { condition: service_healthy }
+      otel-collector: { condition: service_started }
+    read_only: true
+    tmpfs: ["/tmp"]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: aegis
+      POSTGRES_PASSWORD: aegis
+      POSTGRES_DB: aegis
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aegis -d aegis"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.115.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes: ["./deploy/docker/otel-collector.yaml:/etc/otelcol/config.yaml:ro"]
+
+  jaeger:
+    image: jaegertracing/jaeger:2.1.0
+    ports: ["16686:16686"]
+
+  prometheus:
+    image: prom/prometheus:v3.0.1
+    volumes: ["./deploy/docker/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+
+volumes:
+  pgdata:

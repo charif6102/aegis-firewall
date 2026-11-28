@@ -1,0 +1,25 @@
+# Wrap existing MCP servers with Aegis. Point AEGIS_MCP_UPSTREAMS at this file.
+# Tools are classified from their MCP annotations; tools without annotations are treated
+# as side-effecting with every argument sensitive until you relax them here.
+upstreams:
+  - name: github
+    url: https://github-mcp.internal.example.com/mcp
+    prefix: gh_
+    required: false
+    overrides:
+      create_issue:
+        effect: external
+        sensitive_args: [repo]
+        egress_args: [title, body]
+        destination_args: [repo]
+
+  - name: filesystem
+    command: ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/srv/shared"]
+    prefix: fs_
+    overrides:
+      write_file:
+        effect: write
+        sensitive_args: [path]
+      read_text_file:
+        effect: read
+        output_private: true

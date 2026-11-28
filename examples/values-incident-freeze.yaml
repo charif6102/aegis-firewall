@@ -1,0 +1,11 @@
+# Example emergency policy: freeze all outbound email during an incident.
+#   helm upgrade aegis deploy/helm/aegis -f <your values> -f examples/values-incident-freeze.yaml
+policies:
+  default.yaml: |
+    version: 1
+    name: incident-freeze
+    rules:
+      - id: freeze-outbound-email
+        description: Incident response - no outbound email until further notice.
+        match: { tool: send_email }
+        action: deny

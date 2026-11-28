@@ -1,0 +1,49 @@
+server:
+  port: ${PORT:8081}
+  shutdown: graceful
+  error:
+    include-message: never
+
+spring:
+  application:
+    name: aegis-control-plane
+  threads:
+    virtual:
+      enabled: true          # Java 21 virtual threads for request handling
+  datasource:
+    # H2 file database for single-node installs; set AEGIS_DB_URL to a PostgreSQL URL in production.
+    url: ${AEGIS_DB_URL:jdbc:h2:file:./data/controlplane;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH}
+    username: ${AEGIS_DB_USER:sa}
+    password: ${AEGIS_DB_PASSWORD:}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: none         # Flyway owns the schema
+  flyway:
+    enabled: true
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+aegis:
+  engine:
+    base-url: ${AEGIS_ENGINE_URL:http://localhost:8080}
+    timeout: ${AEGIS_ENGINE_TIMEOUT:330s}
+  jwt:
+    secret: ${AEGIS_JWT_SECRET:}
+    ttl: ${AEGIS_JWT_TTL:8h}
+    issuer: aegis-control-plane
+  bootstrap:
+    admin-username: ${AEGIS_ADMIN_USERNAME:admin}
+    admin-password: ${AEGIS_ADMIN_PASSWORD:}
+    tenant: ${AEGIS_TENANT:acme}
+    engine-api-key: ${AEGIS_ENGINE_API_KEY:}

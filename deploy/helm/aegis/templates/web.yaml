@@ -1,0 +1,96 @@
+{{- if .Values.web.enabled }}
+{{- if not .Values.controlPlane.enabled }}
+{{- fail "web.enabled needs controlPlane.enabled: the web app talks only to the control plane." }}
+{{- end }}
+{{- $w := .Values.web }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "aegis.web.fullname" . }}
+  labels:
+    {{- include "aegis.web.selectorLabels" . | nindent 4 }}
+    {{- include "aegis.commonLabels" . | nindent 4 }}
+spec:
+  replicas: {{ $w.replicaCount }}
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels: {{- include "aegis.web.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "aegis.web.selectorLabels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: web
+          image: "{{ $w.image.repository }}:{{ $w.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ $w.image.pullPolicy }}
+          ports:
+            - { name: http, containerPort: 3000, protocol: TCP }
+          env:
+            - { name: CONTROL_PLANE_URL, value: "http://{{ include "aegis.cp.fullname" . }}:8081" }
+            - { name: COOKIE_SECURE, value: {{ $w.cookieSecure | quote }} }
+            - { name: SESSION_TTL_MINUTES, value: {{ $w.sessionTtlMinutes | quote }} }
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }   # ready only when the control plane answers
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            failureThreshold: 3
+          resources: {{- toYaml $w.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 16Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "aegis.web.fullname" . }}
+  labels:
+    {{- include "aegis.web.selectorLabels" . | nindent 4 }}
+    {{- include "aegis.commonLabels" . | nindent 4 }}
+spec:
+  type: {{ $w.service.type }}
+  selector: {{- include "aegis.web.selectorLabels" . | nindent 4 }}
+  ports:
+    - { name: http, port: {{ $w.service.port }}, targetPort: http, protocol: TCP }
+{{- if .Values.networkPolicy.enabled }}
+---
+# Web: open to users on 3000; may call only the control plane (plus DNS).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "aegis.web.fullname" . }}
+  labels:
+    {{- include "aegis.web.selectorLabels" . | nindent 4 }}
+    {{- include "aegis.commonLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "aegis.web.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports: [{ port: 3000, protocol: TCP }]
+  egress:
+    - ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+    - to:
+        - podSelector:
+            matchLabels: {{- include "aegis.cp.selectorLabels" . | nindent 14 }}
+      ports: [{ port: 8081, protocol: TCP }]
+{{- end }}
+{{- end }}

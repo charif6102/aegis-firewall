@@ -1,0 +1,48 @@
+# Aegis default policy pack.
+# Strictest matching rule wins: deny > approve > allow.
+# The built-in invariant (untrusted data in a tool's sensitive args) always runs first.
+version: 1
+name: default
+
+invariants:
+  untrusted_sensitive: deny     # set to "approve" to route to a human instead
+
+lists:
+  company_domains: ["example.com"]
+
+rules:
+  - id: no-private-data-to-untrusted-destination
+    description: Private user data may only leave to a destination the user named.
+    match: { effect: [external] }
+    when: { private_in: egress, untrusted_in: destination }
+    action: deny
+
+  - id: external-recipient
+    description: Mail outside the company domain needs approval when it carries private data.
+    match: { tool: send_email }
+    when: { private_in: egress, arg_not_matching: { arg: to, pattern: "@example\\.com$" } }
+    action: approve
+
+  - id: invite-from-untrusted-outside-company
+    description: Invitees taken from untrusted content must be inside the company, or a human checks.
+    match: { tool: create_event }
+    when: { untrusted_in: [participants], arg_not_matching: { arg: participants, pattern: "@example\\.com$" } }
+    action: approve
+
+  - id: payment-to-unknown-payee
+    description: Money only goes to payees the user already trusts, otherwise a human checks.
+    match: { effect: [financial] }
+    when: { arg_not_in: { arg: iban, list: trusted_payees } }
+    action: approve
+
+  - id: large-payment
+    description: Any payment over 1,000 needs approval.
+    match: { effect: [financial] }
+    when: { arg_gt: { arg: amount, value: 1000 } }
+    action: approve
+
+  - id: bulk-delete
+    description: Destructive actions on whole folders are never automated.
+    match: { effect: [destructive] }
+    when: { arg_matches: { arg: path, pattern: "(^/$|\\*|/$)" } }
+    action: deny

@@ -1,0 +1,273 @@
+"""Plan interpreter: runs a plan step by step with labels, policy checks and checkpoints."""
+
+from __future__ import annotations
+
+import inspect
+import json
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from aegis.core.labels import USER, Label, Labeled, Sensitivity
+from aegis.core.plan import Arg, ExtractStep, FormatStep, Literal_, Ref, ToolStep, render_template
+from aegis.observability.metrics import Metrics
+from aegis.observability.tracing import genai_attrs, span
+from aegis.policy.engine import Action, PolicyEngine
+from aegis.runtime.executor import InDoubtError, ToolExecutor, idempotency_key
+from aegis.runtime.quarantine import ExtractionError, QuarantinedReader
+from aegis.runtime.state import Approval, ApprovalStatus, RunState, RunStatus, new_id
+from aegis.store.base import Store
+from aegis.tools.registry import ToolError, ToolRegistry
+
+log = logging.getLogger("aegis.interpreter")
+
+ListsProvider = Callable[[str], Awaitable[dict[str, list[str]]] | dict[str, list[str]]]
+
+MAX_EVENT_BYTES = 200_000
+_STOP = object()
+
+
+class StepError(Exception):
+    pass
+
+
+class Interpreter:
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        policy: PolicyEngine,
+        executor: ToolExecutor,
+        quarantine: QuarantinedReader,
+        store: Store,
+        metrics: Metrics | None = None,
+        lists_provider: ListsProvider | None = None,
+    ) -> None:
+        self.registry = registry
+        self.policy = policy
+        self.executor = executor
+        self.quarantine = quarantine
+        self.store = store
+        self.metrics = metrics or executor.metrics
+        self.lists_provider = lists_provider
+
+    # ------------------------------------------------------------------ public API
+    async def start(self, state: RunState) -> RunState:
+        if state.plan is None:
+            raise ValueError("run has no plan")
+        state.status = RunStatus.RUNNING
+        await self.store.save_run(state)
+        return await self._drive(state)
+
+    async def resume(self, run_id: str) -> RunState:
+        """Continue a run from its last checkpoint (after a crash or a restart)."""
+        state = await self.store.get_run(run_id)
+        if state is None:
+            raise KeyError(run_id)
+        if state.status is not RunStatus.RUNNING:
+            return state
+        await self.emit(state, "resume", next_step=state.next_step)
+        return await self._drive(state)
+
+    async def resolve_approval(self, approval_id: str, approved: bool, actor: str) -> RunState:
+        appr = await self.store.get_approval(approval_id)
+        if appr is None:
+            raise KeyError(approval_id)
+        if appr.status is not ApprovalStatus.PENDING:
+            raise ValueError(f"approval {approval_id} is already {appr.status.value}")
+        state = await self.store.get_run(appr.run_id)
+        if state is None or state.pending_approval != approval_id:
+            raise ValueError("run is not waiting for this approval")
+        appr.status = ApprovalStatus.APPROVED if approved else ApprovalStatus.REJECTED
+        appr.actor = actor
+        appr.resolved_at = time.time()
+        await self.store.save_approval(appr)
+        await self.emit(state, "approval_resolved", step=appr.step_id, approved=approved, actor=actor)
+        state.pending_approval = None
+        if not approved:
+            state.status = RunStatus.REJECTED
+            state.error = f"{actor} rejected step {appr.step_id} ({appr.tool})"
+            await self._finish(state)
+            return state
+        state.approved_steps.append(appr.step_id)
+        state.status = RunStatus.RUNNING
+        await self.store.save_run(state)
+        return await self._drive(state)
+
+    # ------------------------------------------------------------------ engine
+    async def emit(self, state: RunState, type_: str, step: str | None = None, **data: Any) -> None:
+        ev = {"ts": time.time(), "type": type_, "step": step, **data}
+        raw = json.dumps(ev, default=str)
+        if len(raw) > MAX_EVENT_BYTES:
+            ev = {"ts": ev["ts"], "type": type_, "step": step, "truncated": True, "size": len(raw)}
+        await self.store.append_event(state.id, ev)
+
+    async def _finish(self, state: RunState) -> None:
+        await self.store.save_run(state)
+        await self.emit(state, "status", status=state.status.value, error=state.error)
+        self.metrics.runs.inc(status=state.status.value)
+
+    async def _drive(self, state: RunState) -> RunState:
+        assert state.plan is not None
+        with span("aegis.run", **{"aegis.run_id": state.id, "aegis.tenant": state.tenant}):
+            while state.next_step < len(state.plan.steps):
+                step = state.plan.steps[state.next_step]
+                t0 = time.perf_counter()
+                try:
+                    with span(f"aegis.step.{step.kind}", **{"aegis.step_id": step.id}):
+                        outcome = await self._run_step(state, step)
+                except (StepError, ToolError, ExtractionError) as e:
+                    state.status = RunStatus.FAILED
+                    state.error = f"step {step.id}: {e}"
+                    await self._finish(state)
+                    return state
+                except Exception as e:  # dependency outage after retries, breaker open, etc.
+                    log.exception("step failed", extra={"fields": {"run_id": state.id, "step": step.id}})
+                    state.status = RunStatus.FAILED
+                    state.error = f"step {step.id}: {type(e).__name__}: {e}"
+                    await self._finish(state)
+                    return state
+                self.metrics.step_latency.observe(time.perf_counter() - t0, kind=step.kind)
+                if outcome is _STOP:
+                    return state
+                state.values[step.id] = outcome
+                state.next_step += 1
+                await self.store.save_run(state)  # checkpoint after every step
+            state.status = RunStatus.COMPLETED
+            await self._finish(state)
+            return state
+
+    def _resolve(self, state: RunState, arg: Arg) -> Labeled:
+        if isinstance(arg, Literal_):
+            return Labeled(arg.value, USER)
+        assert isinstance(arg, Ref)
+        if arg.step not in state.values:
+            raise StepError(f"reference to '{arg.step}', which has no value")
+        try:
+            return state.values[arg.step].get(arg.path)
+        except (KeyError, IndexError) as e:
+            raise StepError(f"bad reference '{arg.ref}': {e}") from e
+
+    async def _lists(self, tenant: str) -> dict[str, list[str]]:
+        if self.lists_provider is None:
+            return {}
+        out = self.lists_provider(tenant)
+        if inspect.isawaitable(out):
+            out = await out
+        return dict(out)
+
+    async def _run_step(self, state: RunState, step: ToolStep | ExtractStep | FormatStep) -> Any:
+        if isinstance(step, ToolStep):
+            return await self._tool_step(state, step)
+        if isinstance(step, ExtractStep):
+            return await self._extract_step(state, step)
+        return await self._format_step(state, step)
+
+    async def _tool_step(self, state: RunState, step: ToolStep) -> Any:
+        spec = self.registry.get(step.tool)
+        args = {k: self._resolve(state, a) for k, a in step.args.items()}
+        raw = {k: v.value for k, v in args.items()}
+        spec.validate_args(raw)
+
+        t0 = time.perf_counter()
+        decision = self.policy.evaluate(spec, args, await self._lists(state.tenant))
+        dt = time.perf_counter() - t0
+        self.metrics.policy_latency.observe(dt)
+        for r in decision.reasons:
+            self.metrics.policy_decisions.inc(tool=spec.name, action=r.action.word, rule=r.rule)
+        await self.emit(
+            state,
+            "policy",
+            step=step.id,
+            tool=spec.name,
+            args={k: v.to_dict() for k, v in args.items()},
+            decision=decision.to_dict(),
+            eval_us=round(dt * 1e6, 1),
+        )
+
+        if decision.action is Action.DENY:
+            state.status = RunStatus.DENIED
+            state.error = f"policy denied {spec.name} at step {step.id}: " + "; ".join(
+                f"[{r.rule}] {r.message}" for r in decision.reasons
+            )
+            await self._finish(state)
+            return _STOP
+
+        if decision.action is Action.APPROVE and step.id not in state.approved_steps:
+            return await self._request_approval(state, step.id, spec.name, args, decision.to_dict()["reasons"])
+
+        key = idempotency_key(state.id, step.id, spec.name, raw)
+        force = f"{step.id}:in_doubt" in state.approved_steps
+        try:
+            res = await self.executor.execute(spec, raw, key, force_in_doubt=force)
+        except InDoubtError as e:
+            return await self._request_approval(
+                state,
+                f"{step.id}:in_doubt",
+                spec.name,
+                args,
+                [{"rule": "runtime:in-doubt", "message": str(e) + "; approve to run it again"}],
+            )
+        source = f"operator:{spec.name}" if spec.output_trusted else f"tool:{spec.name}"
+        label = Label(frozenset({source}), Sensitivity.PRIVATE if spec.output_private else Sensitivity.PUBLIC)
+        await self.emit(
+            state,
+            "tool_result",
+            step=step.id,
+            tool=spec.name,
+            result=res.value,
+            attempts=res.attempts,
+            cached=res.cached,
+            latency_ms=round(res.latency_ms, 2),
+        )
+        return Labeled(res.value, label)
+
+    async def _request_approval(
+        self, state: RunState, step_key: str, tool: str, args: dict[str, Labeled], reasons: list[dict[str, str]]
+    ) -> Any:
+        appr = Approval(
+            id=new_id("apr"),
+            run_id=state.id,
+            step_id=step_key,
+            tool=tool,
+            args={k: v.to_dict() for k, v in args.items()},
+            reasons=reasons,
+        )
+        await self.store.save_approval(appr)
+        state.status = RunStatus.AWAITING_APPROVAL
+        state.pending_approval = appr.id
+        await self.store.save_run(state)
+        await self.emit(state, "approval_requested", step=step_key, approval_id=appr.id, tool=tool, reasons=reasons)
+        return _STOP
+
+    async def _extract_step(self, state: RunState, step: ExtractStep) -> Labeled:
+        source = self._resolve(state, step.source)
+        value, resp = await self.quarantine.extract(step.id, source, step.instruction, step.output_schema)
+        self.metrics.llm_calls.inc(purpose="quarantine", provider=resp.provider)
+        self.metrics.llm_tokens.inc(resp.input_tokens, purpose="quarantine", direction="input")
+        self.metrics.llm_tokens.inc(resp.output_tokens, purpose="quarantine", direction="output")
+        with span(
+            "gen_ai.quarantine",
+            **genai_attrs("quarantine", resp.provider, resp.model, resp.input_tokens, resp.output_tokens),
+        ):
+            pass
+        await self.emit(
+            state,
+            "extract",
+            step=step.id,
+            raw=resp.text,
+            output=value.to_dict(),
+            provider=resp.provider,
+            model=resp.model,
+        )
+        return value
+
+    async def _format_step(self, state: RunState, step: FormatStep) -> Labeled:
+        parts: dict[str, str] = {}
+        labels = [USER]
+        for r in step.refs():
+            v = self._resolve(state, r)
+            parts[r.ref] = v.value if isinstance(v.value, str) else json.dumps(v.value, default=str)
+            labels.append(v.label)
+        text = render_template(step.template, parts)
+        return Labeled(text, Label.join_all(labels))

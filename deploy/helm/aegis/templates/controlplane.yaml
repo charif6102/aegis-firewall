@@ -1,0 +1,149 @@
+{{- if .Values.controlPlane.enabled }}
+{{- $cp := .Values.controlPlane }}
+{{- $h2 := not $cp.dbUrl }}
+{{- if and $h2 (gt (int $cp.replicaCount) 1) }}
+{{- fail "controlPlane.dbUrl is empty (H2 file database): use one replica, or set a PostgreSQL URL." }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "aegis.cp.fullname" . }}
+  labels:
+    {{- include "aegis.cp.selectorLabels" . | nindent 4 }}
+    {{- include "aegis.commonLabels" . | nindent 4 }}
+spec:
+  replicas: {{ $cp.replicaCount }}
+  revisionHistoryLimit: 5
+  strategy:
+    {{- if $h2 }}
+    type: Recreate   # one writer on the H2 file
+    {{- else }}
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+    {{- end }}
+  selector:
+    matchLabels: {{- include "aegis.cp.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "aegis.cp.selectorLabels" . | nindent 8 }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8081"
+        prometheus.io/path: /actuator/prometheus
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: control-plane
+          image: "{{ $cp.image.repository }}:{{ $cp.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ $cp.image.pullPolicy }}
+          ports:
+            - { name: http, containerPort: 8081, protocol: TCP }
+          env:
+            - { name: AEGIS_ENGINE_URL, value: "http://{{ include "aegis.fullname" . }}:{{ .Values.service.port }}" }
+            - { name: AEGIS_TENANT, value: {{ $cp.tenant | quote }} }
+            - { name: AEGIS_ADMIN_USERNAME, value: {{ $cp.adminUsername | quote }} }
+            {{- if $cp.dbUrl }}
+            - { name: AEGIS_DB_URL, value: {{ $cp.dbUrl | quote }} }
+            {{- end }}
+          envFrom:
+            - secretRef: { name: {{ $cp.existingSecret }} }
+          startupProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 5
+            failureThreshold: 60       # Spring Boot on a small node can take a minute to start
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: http }
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 10
+            failureThreshold: 3
+          resources: {{- toYaml $cp.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            - { name: data, mountPath: /data }
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 128Mi }
+        - name: data
+          {{- if and $h2 $cp.persistence.enabled }}
+          persistentVolumeClaim: { claimName: {{ include "aegis.cp.fullname" . }}-data }
+          {{- else }}
+          emptyDir: { sizeLimit: 256Mi }
+          {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "aegis.cp.fullname" . }}
+  labels:
+    {{- include "aegis.cp.selectorLabels" . | nindent 4 }}
+    {{- include "aegis.commonLabels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector: {{- include "aegis.cp.selectorLabels" . | nindent 4 }}
+  ports:
+    - { name: http, port: 8081, targetPort: http, protocol: TCP }
+{{- if and $h2 $cp.persistence.enabled }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "aegis.cp.fullname" . }}-data
+  labels:
+    {{- include "aegis.cp.selectorLabels" . | nindent 4 }}
+    {{- include "aegis.commonLabels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep   # users and the audit log survive an uninstall
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with $cp.persistence.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $cp.persistence.size }}
+{{- end }}
+{{- if .Values.networkPolicy.enabled }}
+---
+# Control plane: called only by the web BFF; calls only the engine (plus DNS and Postgres).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "aegis.cp.fullname" . }}
+  labels:
+    {{- include "aegis.cp.selectorLabels" . | nindent 4 }}
+    {{- include "aegis.commonLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "aegis.cp.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {{- include "aegis.web.selectorLabels" . | nindent 14 }}
+      ports: [{ port: 8081, protocol: TCP }]
+  egress:
+    - ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+    - to:
+        - podSelector:
+            matchLabels: {{- include "aegis.selectorLabels" . | nindent 14 }}
+      ports: [{ port: 8080, protocol: TCP }]
+    - ports: [{ port: 5432, protocol: TCP }]
+{{- end }}
+{{- end }}

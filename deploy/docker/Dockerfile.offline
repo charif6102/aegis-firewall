@@ -1,0 +1,24 @@
+# Air-gapped variant of the main Dockerfile. Same runtime layout and hardening, but it starts
+# from a base built locally by deploy/docker/build_offline_base.py (no Docker Hub, no PyPI).
+#   python3 deploy/docker/build_offline_base.py
+#   docker build -f deploy/docker/Dockerfile.offline -t aegis:0.1.0 .
+ARG BASE_IMAGE=aegis/python-base:3.13
+FROM ${BASE_IMAGE}
+ARG VERSION=0.1.0
+LABEL org.opencontainers.image.title="aegis" \
+      org.opencontainers.image.description="Security and reliability runtime for LLM agents (offline build)" \
+      org.opencontainers.image.version="${VERSION}"
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app/src \
+    AEGIS_POLICY_PATH=/app/policies \
+    AEGIS_STORE_URL=sqlite:////data/aegis.db
+COPY src /app/src
+COPY policies/default.yaml /app/policies/default.yaml
+WORKDIR /app
+USER 10001
+EXPOSE 8080
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+  CMD ["python3", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).status == 200 else 1)"]
+ENTRYPOINT ["python3", "-m", "aegis.cli"]
+CMD ["serve", "--host", "0.0.0.0", "--port", "8080"]
