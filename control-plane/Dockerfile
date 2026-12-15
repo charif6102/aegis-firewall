@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # Aegis control plane (Spring Boot 3.5, Java 21). Tests run during the build by default.
-FROM maven:3.9-eclipse-temurin-21 AS build
+FROM maven:3.10.0-eclipse-temurin-27 AS build
 WORKDIR /src
 COPY pom.xml .
 RUN mvn -B -q dependency:go-offline
