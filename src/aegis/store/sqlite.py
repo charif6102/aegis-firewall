@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
 import threading
 import time
-from typing import Any
+from collections.abc import Callable
+from typing import Any, ClassVar
 
 from aegis.runtime.state import Approval, ApprovalStatus, RunState
 
@@ -42,13 +44,35 @@ CREATE TABLE IF NOT EXISTS idempotency (
     created_at REAL NOT NULL
 );
 """
+# v2: leases and work queue, tenant-scoped approvals (applied one by one; "duplicate column" is fine)
+MIGRATIONS = [
+    "ALTER TABLE runs ADD COLUMN lease_owner TEXT",
+    "ALTER TABLE runs ADD COLUMN lease_until REAL NOT NULL DEFAULT 0",
+    "CREATE INDEX IF NOT EXISTS runs_active ON runs(created_at) WHERE status IN ('queued','planning','running')",
+    "ALTER TABLE approvals ADD COLUMN tenant TEXT",
+    "UPDATE approvals SET tenant = (SELECT tenant FROM runs WHERE runs.id = approvals.run_id) WHERE tenant IS NULL",
+    "CREATE INDEX IF NOT EXISTS approvals_tenant ON approvals(tenant, status, created_at)",
+    "CREATE INDEX IF NOT EXISTS runs_finished ON runs(updated_at) "
+    "WHERE status IN ('completed','denied','rejected','failed')",
+    "CREATE INDEX IF NOT EXISTS approvals_run ON approvals(run_id)",
+    "CREATE INDEX IF NOT EXISTS idempotency_created ON idempotency(created_at)",
+]
+FINISHED = "('completed','denied','rejected','failed')"
+ACTIVE = "('queued','planning','running')"
 
 
 class SQLiteStore:
+    # Stores opened on the same database file in one process share listeners, so a notification
+    # reaches every app instance on that file (the single-host equivalent of Postgres NOTIFY).
+    _registry: ClassVar[dict[str, list[Callable[[str, str], None]]]] = {}
+
     def __init__(self, path: str = ":memory:") -> None:
         self.path = path
         self._conn: sqlite3.Connection | None = None
         self._lock = threading.Lock()
+        key = f"mem:{id(self)}" if path in ("", ":memory:") else os.path.abspath(path)
+        self._handlers = SQLiteStore._registry.setdefault(key, [])
+        self._mine: list[Callable[[str, str], None]] = []
 
     def _c(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -68,11 +92,21 @@ class SQLiteStore:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(SCHEMA)
+            for m in MIGRATIONS:
+                try:
+                    conn.execute(m)
+                except sqlite3.OperationalError as e:
+                    if "duplicate column" not in str(e):
+                        raise
             self._conn = conn
 
         await self._run(_open)
 
     async def close(self) -> None:
+        for h in self._mine:
+            if h in self._handlers:
+                self._handlers.remove(h)
+        self._mine.clear()
         if self._conn is not None:
             await self._run(self._conn.close)
             self._conn = None
@@ -83,6 +117,132 @@ class SQLiteStore:
             return True
         except Exception:  # noqa: BLE001 (a health probe must never raise)
             return False
+
+    # ---- notifications (in-process: SQLite is single-host by nature)
+    def add_listener(self, handler: Callable[[str, str], None]) -> None:
+        self._handlers.append(handler)
+        self._mine.append(handler)
+
+    def _notify(self, channel: str, payload: str) -> None:
+        for h in list(self._handlers):
+            h(channel, payload)
+
+    async def notify(self, channel: str, payload: str) -> None:
+        self._notify(channel, payload)
+
+    async def purge(self, older_than: float, limit: int) -> int:
+        def q() -> int:
+            c = self._c()
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                ids = [
+                    r[0]
+                    for r in c.execute(
+                        f"SELECT id FROM runs WHERE status IN {FINISHED} AND updated_at < ? "  # noqa: S608 (constants)
+                        "ORDER BY updated_at LIMIT ?",
+                        (older_than, limit),
+                    ).fetchall()
+                ]
+                for table, col in (("events", "run_id"), ("approvals", "run_id"), ("runs", "id")):
+                    c.executemany(f"DELETE FROM {table} WHERE {col}=?", [(i,) for i in ids])  # noqa: S608
+                c.execute(
+                    "DELETE FROM idempotency WHERE key IN (SELECT key FROM idempotency WHERE created_at < ? LIMIT ?)",
+                    (older_than, limit),
+                )
+                c.execute("COMMIT")
+            except BaseException:
+                c.execute("ROLLBACK")
+                raise
+            return len(ids)
+
+        return int(await self._run(q))
+
+    # ---- work distribution
+    async def create_run(self, state: RunState, owner: str | None, lease_s: float) -> None:
+        state.updated_at = time.time()
+        until = time.time() + lease_s if owner else 0.0
+        await self._run(
+            lambda: self._c().execute(
+                "INSERT INTO runs(id, tenant, status, data, created_at, updated_at, lease_owner, lease_until) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    state.id,
+                    state.tenant,
+                    state.status.value,
+                    json.dumps(state.to_dict()),
+                    state.created_at,
+                    state.updated_at,
+                    owner,
+                    until,
+                ),
+            )
+        )
+        if owner is None:
+            self._notify("work", state.id)
+
+    async def claim_runs(self, owner: str, lease_s: float, limit: int) -> list[RunState]:
+        def q() -> list[Any]:
+            c = self._c()
+            now = time.time()
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                rows = c.execute(
+                    f"SELECT id, data FROM runs WHERE status IN {ACTIVE} AND lease_until < ? "  # noqa: S608 (constant fragments only)
+                    "ORDER BY created_at LIMIT ?",
+                    (now, limit),
+                ).fetchall()
+                c.executemany(
+                    "UPDATE runs SET lease_owner=?, lease_until=? WHERE id=?",
+                    [(owner, now + lease_s, r[0]) for r in rows],
+                )
+                c.execute("COMMIT")
+            except BaseException:
+                c.execute("ROLLBACK")
+                raise
+            return rows
+
+        return [RunState.from_dict(json.loads(r[1])) for r in await self._run(q)]
+
+    async def acquire_lease(self, run_id: str, owner: str, lease_s: float) -> bool:
+        now = time.time()
+        cur = await self._run(
+            lambda: self._c().execute(
+                "UPDATE runs SET lease_owner=?, lease_until=? WHERE id=? AND (lease_until < ? OR lease_owner=?)",
+                (owner, now + lease_s, run_id, now, owner),
+            )
+        )
+        return bool(cur.rowcount)
+
+    async def renew_lease(self, run_id: str, owner: str, lease_s: float) -> bool:
+        cur = await self._run(
+            lambda: self._c().execute(
+                "UPDATE runs SET lease_until=? WHERE id=? AND lease_owner=?", (time.time() + lease_s, run_id, owner)
+            )
+        )
+        return bool(cur.rowcount)
+
+    async def release_lease(self, run_id: str, owner: str) -> None:
+        await self._run(
+            lambda: self._c().execute(
+                "UPDATE runs SET lease_owner=NULL, lease_until=0 WHERE id=? AND lease_owner=?", (run_id, owner)
+            )
+        )
+
+    async def queue_stats(self) -> dict[str, float]:
+        now = time.time()
+        row = await self._run(
+            lambda: (
+                self._c()
+                .execute(
+                    "SELECT sum(status='queued'), sum(status<>'queued'), "  # noqa: S608 (constant fragments only)
+                    "coalesce(max(CASE WHEN status='queued' THEN ? - created_at END), 0) "
+                    f"FROM runs WHERE status IN {ACTIVE}",
+                    (now,),
+                )
+                .fetchone()
+            )
+        )
+        return {"queued": float(row[0] or 0), "active": float(row[1] or 0), "oldest_queued_s": float(row[2] or 0)}
 
     # ---- runs
     async def save_run(self, state: RunState) -> None:
@@ -121,6 +281,7 @@ class SQLiteStore:
                 (run_id, event.get("ts", time.time()), json.dumps(event, default=str)),
             )
         )
+        self._notify("run", run_id)
 
     async def get_events(self, run_id: str) -> list[dict[str, Any]]:
         rows = await self._run(
@@ -132,7 +293,7 @@ class SQLiteStore:
     async def save_approval(self, approval: Approval) -> None:
         await self._run(
             lambda: self._c().execute(
-                "INSERT INTO approvals(id, run_id, status, data, created_at) VALUES (?,?,?,?,?) "
+                "INSERT INTO approvals(id, run_id, status, data, created_at, tenant) VALUES (?,?,?,?,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET status=excluded.status, data=excluded.data",
                 (
                     approval.id,
@@ -140,6 +301,7 @@ class SQLiteStore:
                     approval.status.value,
                     json.dumps(approval.to_dict()),
                     approval.created_at,
+                    approval.tenant,
                 ),
             )
         )
@@ -150,17 +312,20 @@ class SQLiteStore:
         )
         return Approval.from_dict(json.loads(row[0])) if row else None
 
-    async def list_approvals(self, status: ApprovalStatus | None = None, limit: int = 100) -> list[Approval]:
+    async def list_approvals(
+        self, status: ApprovalStatus | None = None, limit: int = 100, tenant: str | None = None
+    ) -> list[Approval]:
         def q() -> list[Any]:
-            if status:
-                return (
-                    self._c()
-                    .execute(
-                        "SELECT data FROM approvals WHERE status=? ORDER BY created_at LIMIT ?", (status.value, limit)
-                    )
-                    .fetchall()
+            st = status.value if status else None
+            return (
+                self._c()
+                .execute(
+                    "SELECT data FROM approvals WHERE (? IS NULL OR status=?) AND (? IS NULL OR tenant=?) "
+                    "ORDER BY created_at LIMIT ?",
+                    (st, st, tenant, tenant, limit),
                 )
-            return self._c().execute("SELECT data FROM approvals ORDER BY created_at LIMIT ?", (limit,)).fetchall()
+                .fetchall()
+            )
 
         return [Approval.from_dict(json.loads(r[0])) for r in await self._run(q)]
 

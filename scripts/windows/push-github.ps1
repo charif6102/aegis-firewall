@@ -73,6 +73,13 @@ Write-Host "No secrets staged ($(@($staged).Count) files)."
 & git -c $safe diff --cached --quiet
 if ($LASTEXITCODE -ne 0) {
     $msg = Join-Path $env:TEMP "aegis-commit-msg.txt"
+    $custom = Join-Path $Root ".commit-message.txt"   # optional: the message for this update
+    if (Test-Path $custom) {
+        Copy-Item $custom $msg -Force
+        G commit -q -F $msg
+        Remove-Item $custom, $msg -ErrorAction SilentlyContinue
+        Write-Host "Committed."
+    } else {
     @"
 Aegis: agent firewall against prompt injection
 
@@ -87,6 +94,7 @@ Claude-Session: https://claude.ai/code/session_0185bEx3mrxJLpBac2KES3uX
     G commit -q -F $msg
     Remove-Item $msg -ErrorAction SilentlyContinue
     Write-Host "Committed."
+    }
 } else { Write-Host "Nothing new to commit." }
 
 Step "Publishing to GitHub"

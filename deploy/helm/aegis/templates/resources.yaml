@@ -81,13 +81,17 @@ spec:
         - podSelector:
             matchLabels: {{- include "aegis.cp.selectorLabels" . | nindent 14 }}
       ports: [{ port: 8080, protocol: TCP }]
+    {{- with .Values.networkPolicy.monitoringFrom }}
+    - from: {{- toYaml . | nindent 8 }}   # Prometheus scrapes /metrics
+      ports: [{ port: 8080, protocol: TCP }]
+    {{- end }}
     {{- else }}
     - from: {{- toYaml .Values.networkPolicy.ingressFrom | nindent 8 }}
       ports: [{ port: 8080, protocol: TCP }]
     {{- end }}
   egress:
     - ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
-    - ports: [{ port: 5432, protocol: TCP }, { port: 4317, protocol: TCP }, { port: 4318, protocol: TCP }]
+    - ports: [{ port: 5432, protocol: TCP }, { port: 6379, protocol: TCP }, { port: 4317, protocol: TCP }, { port: 4318, protocol: TCP }]
     {{- if .Values.networkPolicy.egressHttps }}
     - ports: [{ port: 443, protocol: TCP }]
     {{- end }}

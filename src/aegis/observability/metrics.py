@@ -73,6 +73,29 @@ class Histogram:
         return "\n".join(lines)
 
 
+class Gauge:
+    """Last value set; ``fn`` (optional) is called at render time to refresh it."""
+
+    def __init__(self, name: str, help_: str) -> None:
+        self.name = name
+        self.help = help_
+        self._values: dict[LabelKey, float] = {}
+
+    def set(self, value: float, **labels: str) -> None:
+        self._values[_key(labels)] = value
+
+    def value(self, **labels: str) -> float:
+        return self._values.get(_key(labels), 0.0)
+
+    def clear(self) -> None:
+        self._values.clear()
+
+    def render(self) -> str:
+        lines = [f"# HELP {self.name} {self.help}", f"# TYPE {self.name} gauge"]
+        lines += [f"{self.name}{_fmt_labels(k)} {v:g}" for k, v in sorted(self._values.items())]
+        return "\n".join(lines)
+
+
 class Metrics:
     def __init__(self) -> None:
         self.runs = Counter("aegis_runs_total", "Runs finished, by final status")
@@ -86,7 +109,24 @@ class Metrics:
         self.tool_latency = Histogram("aegis_tool_call_seconds", "Tool call latency")
         self.step_latency = Histogram("aegis_step_seconds", "Plan step latency, excluding LLM time")
         self.http_latency = Histogram("aegis_http_request_seconds", "HTTP request latency")
+        self.lease_takeovers = Counter(
+            "aegis_lease_takeovers_total", "Runs taken over after their owner's lease expired"
+        )
+        self.leases_lost = Counter(
+            "aegis_leases_lost_total", "Runs this process stopped because another process took them over"
+        )
+        self.queue = Gauge("aegis_queue", "Runs by queue state (queued, active) and age of the oldest queued run")
+        self.rate_limited = Counter("aegis_rate_limited_total", "Requests rejected by the rate limiter, by tenant")
+        self.rate_limit_degraded = Counter(
+            "aegis_rate_limit_degraded_total", "Rate-limit decisions made per process because Redis was unreachable"
+        )
+
+        self.policy_info = Gauge("aegis_policy_info", "1 for the policy this process enforces, by content digest")
+        self.purged_runs = Counter("aegis_purged_runs_total", "Finished runs deleted by the retention job")
+        # unlabeled counters exist at 0 from the start, so rate()/increase() and alerts see them
+        for c in (self.lease_takeovers, self.leases_lost, self.rate_limit_degraded, self.purged_runs):
+            c.inc(0)
 
     def render(self) -> str:
-        parts = [m.render() for m in vars(self).values() if isinstance(m, Counter | Histogram)]
+        parts = [m.render() for m in vars(self).values() if isinstance(m, Counter | Histogram | Gauge)]
         return "\n".join(parts) + "\n"

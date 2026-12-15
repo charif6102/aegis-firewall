@@ -13,6 +13,7 @@ from aegis.core.plan import Plan
 
 
 class RunStatus(StrEnum):
+    QUEUED = "queued"  # accepted, waiting for a worker
     PLANNING = "planning"
     RUNNING = "running"
     AWAITING_APPROVAL = "awaiting_approval"
@@ -48,10 +49,12 @@ class Approval:
     actor: str | None = None
     created_at: float = field(default_factory=time.time)
     resolved_at: float | None = None
+    tenant: str = "default"  # copied from the run, so listing approvals is one indexed query per tenant
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
+            "tenant": self.tenant,
             "run_id": self.run_id,
             "step_id": self.step_id,
             "tool": self.tool,

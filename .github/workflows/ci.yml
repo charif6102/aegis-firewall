@@ -17,8 +17,8 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with: { python-version: "3.13", cache: pip }
       - run: pip install -e ".[dev]"
       - run: ruff check src tests deploy/docker
@@ -37,29 +37,35 @@ jobs:
         ports: ["5432:5432"]
         options: >-
           --health-cmd "pg_isready -U aegis" --health-interval 5s --health-timeout 3s --health-retries 10
+      valkey:
+        image: valkey/valkey:8-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "valkey-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
     env:
       AEGIS_TEST_PG_URL: postgresql://aegis:aegis@localhost:5432/aegis
+      AEGIS_TEST_REDIS_URL: redis://localhost:6379/0
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with: { python-version: "${{ matrix.python }}", cache: pip }
-      - run: pip install -e ".[dev,postgres]"
+      - run: pip install -e ".[dev,postgres,redis]"
       - run: pytest --cov --cov-report=term --cov-report=xml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: matrix.python == '3.13'
         with: { name: coverage, path: coverage.xml }
 
   benchmark:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with: { python-version: "3.13", cache: pip }
       - run: pip install -e .
       - name: Security benchmark gate (ASR <= 2%, utility >= 90% of baseline, policy p95 < 2 ms)
         run: aegis bench --out results --gate
       - run: cat results/benchmark.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with: { name: benchmark, path: results/ }
 
   control-plane:
@@ -67,17 +73,23 @@ jobs:
     runs-on: ubuntu-latest
     defaults: { run: { working-directory: control-plane } }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
         with: { distribution: temurin, java-version: "21", cache: maven }
       - run: mvn -B verify
 
   web:
     # Node.js BFF (tests + typecheck) and the React app (typecheck + Vite build)
     runs-on: ubuntu-latest
+    services:
+      valkey:
+        image: valkey/valkey:8-alpine
+        ports: ["6379:6379"]
+    env:
+      TEST_REDIS_URL: redis://localhost:6379/0
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with: { node-version: "24" }
       - name: BFF tests (no runtime dependencies)
         working-directory: web/bff
@@ -92,8 +104,8 @@ jobs:
   security:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with: { python-version: "3.13" }
       - run: pip install -e ".[postgres,otel]" pip-audit
       - run: pip-audit --skip-editable
@@ -101,31 +113,42 @@ jobs:
   helm:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e  # v5.1.0
       - run: helm lint deploy/helm/aegis
       - run: helm template aegis deploy/helm/aegis > rendered.yaml
       - run: helm template aegis deploy/helm/aegis -f deploy/helm/aegis/values-single-node.yaml >> rendered.yaml
-      - name: Refuse SQLite with several replicas
+      - run: helm lint deploy/helm/aegis -f deploy/helm/aegis/values-production.yaml
+      - run: helm template aegis deploy/helm/aegis -f deploy/helm/aegis/values-production.yaml >> rendered.yaml
+      - name: Unsafe combinations are refused at install time
         run: |
-          if helm template aegis deploy/helm/aegis --set store.url=sqlite:///x.db --set replicaCount=2 2>/dev/null; then
-            echo "chart should have failed"; exit 1; fi
+          refuse() { if helm template aegis deploy/helm/aegis "$@" >/dev/null 2>&1; then echo "should fail: $*"; exit 1; fi; }
+          refuse --set store.url=sqlite:///x.db --set replicaCount=2
+          refuse --set store.url=sqlite:///x.db --set autoscaling.enabled=false --set replicaCount=1 --set worker.enabled=true
+          refuse --set controlPlane.enabled=true --set web.enabled=true --set web.replicaCount=3
+          refuse --set controlPlane.enabled=true --set controlPlane.autoscaling.enabled=true
+          refuse --set worker.enabled=true --set worker.keda.enabled=true --set worker.autoscaling.enabled=true
+          refuse --set config.role=bogus
+      # CRDs (KEDA, CloudNativePG, Prometheus Operator) are validated against the community catalog
       - uses: docker://ghcr.io/yannh/kubeconform:v0.6.7
-        with: { args: "-strict -summary -ignore-missing-schemas rendered.yaml" }
+        with:
+          args: >-
+            -strict -summary -ignore-missing-schemas
+            -schema-location default
+            -schema-location https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json
+            rendered.yaml
 
   k8s-e2e:
     # Air-gapped image build + real Kubernetes (k3s) + Helm install + end-to-end checks.
     needs: [lint, test]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with: { python-version: "3.13" }
       - run: pip install -e .
-      - name: Build the offline base and the app image
-        run: |
-          python deploy/docker/build_offline_base.py --tag aegis/python-base:3.13
-          docker build -f deploy/docker/Dockerfile.offline -t aegis:0.1.0 .
+      - name: Build the engine image (standard Dockerfile; the offline variant is for air-gapped hosts)
+        run: docker build -t aegis:0.1.0 .
       - name: Build the control plane and web images (tests already ran in their own jobs)
         run: |
           docker build --build-arg RUN_TESTS=false -t aegis-control-plane:0.1.0 control-plane
@@ -135,7 +158,7 @@ jobs:
           curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="--disable traefik --write-kubeconfig-mode 644" sh -
           echo "KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> "$GITHUB_ENV"
           until kubectl get nodes | grep -q " Ready"; do sleep 2; done
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e  # v5.1.0
       - name: Install the chart
         run: |
           for img in aegis aegis-control-plane aegis-web; do docker save "$img:0.1.0" | sudo k3s ctr images import -; done
@@ -170,23 +193,23 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
         if: github.event_name != 'pull_request'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
             type=sha
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: .
           load: true
@@ -199,13 +222,13 @@ jobs:
           for i in $(seq 1 30); do curl -sf localhost:8080/readyz && break; sleep 1; done
           curl -sf -H 'x-api-key: sk_ci' localhost:8080/v1/tools > /dev/null
           test "$(docker inspect -f '{{.Config.User}}' aegis:ci)" = "10001"
-      - uses: aquasecurity/trivy-action@0.28.0
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
         with:
           image-ref: aegis:ci
           severity: HIGH,CRITICAL
           exit-code: "1"
           ignore-unfixed: true
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         if: github.event_name != 'pull_request'
         with:
           context: .
@@ -213,5 +236,60 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
+          provenance: true
+          sbom: true
+
+  app-images:
+    # Control plane and web console: build, scan, and publish next to the engine image
+    needs: [control-plane, web]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        app: [control-plane, web]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}-${{ matrix.app }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=sha
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: ${{ matrix.app }}
+          load: true
+          build-args: RUN_TESTS=false   # the tests ran in the control-plane and web jobs
+          tags: aegis-${{ matrix.app }}:ci
+          cache-from: type=gha,scope=${{ matrix.app }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.app }}
+      - name: Runs as non-root
+        run: test "$(docker inspect -f '{{.Config.User}}' aegis-${{ matrix.app }}:ci)" = "10001"
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        with:
+          image-ref: aegis-${{ matrix.app }}:ci
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        if: github.event_name != 'pull_request'
+        with:
+          context: ${{ matrix.app }}
+          build-args: RUN_TESTS=false
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.app }}
           provenance: true
           sbom: true

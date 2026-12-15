@@ -23,3 +23,5 @@ node_modules/
 control-plane/target/
 control-plane/data/
 .env
+.commit-message.txt
+results/load/*.json

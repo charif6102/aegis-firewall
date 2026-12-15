@@ -15,6 +15,7 @@ from typing import Any
 import jsonschema
 
 from aegis.core.labels import Label, Labeled
+from aegis.core.schema import compiled, validate
 from aegis.providers.base import LLMRequest, LLMResponse, Provider
 from aegis.providers.http import extract_json
 
@@ -52,7 +53,7 @@ class QuarantinedReader:
     ) -> tuple[Labeled, LLMResponse]:
         hardened = _harden(schema)
         try:
-            jsonschema.Draft202012Validator.check_schema(hardened)
+            compiled(hardened)  # checks the schema once per distinct schema, then cached
         except jsonschema.SchemaError as e:
             raise ExtractionError(f"invalid output schema: {e.message}") from e
         content = source.value if isinstance(source.value, str) else json.dumps(source.value, default=str)
@@ -69,7 +70,7 @@ class QuarantinedReader:
         )
         try:
             out = extract_json(resp.text)
-            jsonschema.validate(out, hardened)
+            validate(out, hardened)
         except (ValueError, jsonschema.ValidationError) as e:
             raise ExtractionError(f"quarantined output rejected: {str(e)[:300]}") from e
         label = source.label.join(Label(frozenset({f"quarantine:{step_id}"}), source.label.sensitivity))

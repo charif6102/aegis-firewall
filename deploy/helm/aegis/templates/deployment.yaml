@@ -5,6 +5,12 @@
 {{- if and $sqlite .Values.autoscaling.enabled }}
 {{- fail "store.url is SQLite: disable autoscaling (it would add replicas) or use Postgres." }}
 {{- end }}
+{{- if and $sqlite .Values.worker.enabled }}
+{{- fail "store.url is SQLite: separate workers need a shared Postgres store." }}
+{{- end }}
+{{- if not (has .Values.config.role (list "all" "api" "worker")) }}
+{{- fail "config.role must be all, api or worker" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -54,27 +60,8 @@ spec:
           ports:
             - { name: http, containerPort: 8080, protocol: TCP }
           env:
-            - { name: AEGIS_POLICY_PATH, value: /app/policies }
-            - { name: AEGIS_PLANNER, value: {{ .Values.config.planner | quote }} }
-            - { name: AEGIS_QUARANTINE, value: {{ .Values.config.quarantine | quote }} }
-            - { name: AEGIS_TOOLS, value: {{ .Values.config.tools | quote }} }
-            - { name: AEGIS_LISTS, value: {{ .Values.config.lists | quote }} }
-            - { name: AEGIS_RATE_LIMIT_RPS, value: {{ .Values.config.rateLimitRps | quote }} }
-            - { name: AEGIS_RATE_LIMIT_BURST, value: {{ .Values.config.rateLimitBurst | quote }} }
-            - { name: AEGIS_LOG_LEVEL, value: {{ .Values.config.logLevel | quote }} }
-            - { name: AEGIS_MCP_ALLOWED_HOSTS, value: {{ .Values.config.mcpAllowedHosts | quote }} }
-            - { name: AEGIS_RESUME_ON_START, value: {{ .Values.config.resumeOnStart | quote }} }
-            {{- if .Values.config.otelEndpoint }}
-            - { name: OTEL_EXPORTER_OTLP_ENDPOINT, value: {{ .Values.config.otelEndpoint | quote }} }
-            - { name: OTEL_SERVICE_NAME, value: aegis }
-            {{- end }}
-            {{- if .Values.store.url }}
-            - { name: AEGIS_STORE_URL, value: {{ .Values.store.url | quote }} }
-            {{- else }}
-            - name: AEGIS_STORE_URL
-              valueFrom:
-                secretKeyRef: { name: {{ .Values.store.existingSecret }}, key: {{ .Values.store.urlKey }} }
-            {{- end }}
+            - { name: AEGIS_ROLE, value: {{ .Values.config.role | quote }} }
+            {{- include "aegis.engineEnv" . | nindent 12 }}
           envFrom:
             - secretRef: { name: {{ .Values.secrets.existingSecret }}, optional: true }
           readinessProbe:

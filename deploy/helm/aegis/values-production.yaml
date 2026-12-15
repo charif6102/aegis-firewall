@@ -1,0 +1,96 @@
+# Production profile: many users, several zones, nothing stored in a pod.
+#   helm install aegis deploy/helm/aegis -n aegis -f deploy/helm/aegis/values-production.yaml
+# Needs: the CloudNativePG operator, KEDA, an ingress controller, cert-manager (for TLS), and these secrets:
+#   aegis-secrets        AEGIS_API_KEYS (hashed: "tenant:sha256=..."), provider keys (ANTHROPIC_API_KEY, ...)
+#   aegis-valkey         password, session-secret (32+ chars)       (or use a managed Redis, see below)
+#   aegis-control-plane  AEGIS_JWT_SECRET, AEGIS_ADMIN_PASSWORD, AEGIS_ENGINE_API_KEY
+#
+# Traffic: ingress -> web (React + BFF, sessions in Valkey) -> control plane (Spring Boot)
+#          -> engine API (role=api) -> PostgreSQL queue <- workers (role=worker, scaled by queue depth)
+
+image:
+  repository: ghcr.io/charif6102/aegis-firewall
+
+config:
+  role: api                  # the API pods serve; the worker deployment executes queued runs
+  workerConcurrency: 32
+  leaseSeconds: 30
+
+autoscaling:                 # engine API
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 30
+  targetCPUUtilizationPercentage: 65
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
+
+worker:
+  enabled: true
+  keda:
+    enabled: true            # scale on queued runs, from 2 to 100 pods
+    minReplicas: 2
+    maxReplicas: 100
+    runsPerReplica: 32
+
+postgres:
+  cnpg:
+    enabled: true
+    instances: 3
+    storageSize: 100Gi
+
+valkey:
+  enabled: true              # for a managed Redis instead: valkey.enabled=false,
+                             # redis.existingSecret=<secret with AEGIS_REDIS_URL>, web.existingSecret=<REDIS_URL, SESSION_SECRET>
+
+controlPlane:
+  enabled: true
+  image: { repository: ghcr.io/charif6102/aegis-firewall-control-plane }
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 6
+
+web:
+  enabled: true
+  image: { repository: ghcr.io/charif6102/aegis-firewall-web }
+  cookieSecure: true
+  trustProxyHops: 1          # behind one ingress
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "360"
+  hosts:
+    - host: aegis.example.com
+      paths: [{ path: /, pathType: Prefix }]
+  tls:
+    - secretName: aegis-tls
+      hosts: [aegis.example.com]
+
+sso:
+  enabled: true
+  issuer: https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0   # your tenant
+  clientId: 00000000-0000-0000-0000-000000000000
+  redirectUri: https://aegis.example.com/bff/oidc/callback
+  adminGroups: aegis-admins
+  operatorGroups: aegis-operators
+  defaultRole: VIEWER
+
+networkPolicy:
+  enabled: true
+
+serviceMonitor:
+  enabled: true
+
+prometheusRules:
+  enabled: true
+grafanaDashboard:
+  enabled: true

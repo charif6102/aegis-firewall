@@ -158,7 +158,7 @@ def test_async_run_and_rate_limit(tmp_path):
 
 
 def test_resume_on_start(tmp_path):
-    """A run left RUNNING by a dead process is resumed when the gateway starts."""
+    """A run left RUNNING by a dead process (no live lease) is taken over by the worker."""
 
     async def go():
         from aegis.core.plan import Plan
@@ -176,8 +176,11 @@ def test_resume_on_start(tmp_path):
         async with lifespan(app):
             import asyncio
 
-            await asyncio.gather(*app.state.holder["tasks"])
             a = ASGIClient(app, {"x-api-key": KEY_A})
+            for _ in range(100):
+                if (await a.get("/v1/runs/run_orphan")).json()["status"] == "completed":
+                    break
+                await asyncio.sleep(0.05)
             assert (await a.get("/v1/runs/run_orphan")).json()["status"] == "completed"
 
     run(go())
@@ -305,5 +308,33 @@ def test_demo_endpoints_off_for_custom_tools(tmp_path):
         app = create_app(settings(tmp_path, demo=False))
         async with lifespan(app):
             assert (await ASGIClient(app, {"x-api-key": KEY_A}).get("/v1/demo/state")).status_code == 404
+
+    run(go())
+
+
+def test_policy_reload_reaches_every_replica(tmp_path):
+    """Before: reload changed only the pod that got the request. Now every replica follows."""
+
+    async def go():
+        import asyncio
+        import shutil
+
+        pol = tmp_path / "policy.yaml"
+        shutil.copy("policies/default.yaml", pol)
+        s1 = settings(tmp_path, policy_path=str(pol))
+        app1, app2 = create_app(s1), create_app(s1)
+        async with lifespan(app1), lifespan(app2):
+            c1, c2 = ASGIClient(app1, {"x-api-key": KEY_A}), ASGIClient(app2, {"x-api-key": KEY_A})
+            before = (await c2.get("/metrics")).text
+            pol.write_text(pol.read_text().replace("name: default", "name: tightened"))
+            r = await c1.post("/v1/policy/reload", {})
+            assert r.status_code == 200
+            digest = r.json()["digest"]
+            assert f'aegis_policy_info{{digest="{digest}"}} 1' not in before
+            for _ in range(50):
+                if f'aegis_policy_info{{digest="{digest}"}} 1' in (await c2.get("/metrics")).text:
+                    break
+                await asyncio.sleep(0.05)
+            assert f'aegis_policy_info{{digest="{digest}"}} 1' in (await c2.get("/metrics")).text
 
     run(go())

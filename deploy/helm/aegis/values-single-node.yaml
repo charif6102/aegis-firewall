@@ -16,7 +16,6 @@ podDisruptionBudget:
   enabled: false
 config:
   planner: simulator          # offline demo planner; set provider specs for real models
-  resumeOnStart: true         # safe with one replica
 controlPlane:
   enabled: true
   image:

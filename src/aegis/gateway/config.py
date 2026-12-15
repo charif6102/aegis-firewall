@@ -36,7 +36,12 @@ class Settings:
     mcp_upstreams_file: str = ""
     log_level: str = "INFO"
     json_logs: bool = True
-    resume_on_start: bool = True
+    resume_on_start: bool = True  # kept for compatibility: takeover of dead owners' runs is continuous now
+    role: str = "all"  # all: serve the API and work the queue; api: serve only; worker: work the queue only
+    worker_concurrency: int = 16  # runs one process drives at the same time
+    lease_seconds: float = 30.0  # how long a silent owner keeps a run before another process takes it over
+    redis_url: str = ""  # shared rate limiting across replicas (redis:// or rediss://); empty = per process
+    retention_days: float = 30.0  # finished runs older than this are deleted (0 = keep forever)
     results_dir: str = "results"  # benchmark reports shown in the dashboard
     demo: bool | None = None  # demo endpoints (inject an attack, reset); default: on with the demo tools
 
@@ -69,6 +74,11 @@ class Settings:
             log_level=_env("AEGIS_LOG_LEVEL", "INFO"),
             json_logs=_bool("AEGIS_JSON_LOGS", True),
             resume_on_start=_bool("AEGIS_RESUME_ON_START", True),
+            role=_env("AEGIS_ROLE", "all"),
+            worker_concurrency=int(_env("AEGIS_WORKER_CONCURRENCY", "16")),
+            lease_seconds=float(_env("AEGIS_LEASE_SECONDS", "30")),
+            redis_url=_env("AEGIS_REDIS_URL"),
+            retention_days=float(_env("AEGIS_RETENTION_DAYS", "30")),
             results_dir=_env("AEGIS_RESULTS_DIR", cls.results_dir),
             demo=(_bool("AEGIS_DEMO", False) if _env("AEGIS_DEMO") else None),
         )

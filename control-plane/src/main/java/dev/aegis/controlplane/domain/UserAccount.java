@@ -41,6 +41,14 @@ public class UserAccount {
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 
+    /** "local" (password) or "oidc" (single sign-on; password login is impossible). */
+    @Column(name = "auth_source", nullable = false, length = 16)
+    private String authSource = "local";
+
+    /** Identity-provider subject ("issuer|sub") for SSO accounts. */
+    @Column(name = "external_id", unique = true, length = 255)
+    private String externalId;
+
     protected UserAccount() {}
 
     public UserAccount(String username, String passwordHash, Role role, Tenant tenant) {
@@ -62,4 +70,12 @@ public class UserAccount {
     public void setRole(Role role) { this.role = role; }
     public void setEnabled(boolean enabled) { this.enabled = enabled; }
     public void setPasswordHash(String passwordHash) { this.passwordHash = passwordHash; }
+    public String getAuthSource() { return authSource; }
+    public String getExternalId() { return externalId; }
+
+    /** Marks the account as SSO-only and binds it to the identity provider's subject. */
+    public void linkSso(String externalId) {
+        this.authSource = "oidc";
+        this.externalId = externalId;
+    }
 }

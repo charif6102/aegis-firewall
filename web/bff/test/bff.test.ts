@@ -54,6 +54,9 @@ before(async () => {
     secureCookies: false,
     maxBodyBytes: 1000,
     proxyTimeoutMs: 5000,
+    redisUrl: "",
+    sessionSecret: "",
+    trustProxyHops: 0,
   });
   await new Promise<void>((r) => app.server.listen(0, "127.0.0.1", () => r()));
   base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
@@ -182,5 +185,17 @@ describe("static app and headers", () => {
   it("has health and readiness probes", async () => {
     assert.equal((await fetch(`${base}/healthz`)).status, 200);
     assert.equal((await (await fetch(`${base}/readyz`)).json()).ready, true);
+  });
+});
+
+describe("client address behind proxies", () => {
+  it("trusts only the declared number of proxy hops", async () => {
+    const { clientIp } = await import("../src/server.ts");
+    const req = (xff: string) =>
+      ({ headers: { "x-forwarded-for": xff }, socket: { remoteAddress: "10.0.0.9" } }) as unknown as IncomingMessage;
+    assert.equal(clientIp(req("1.1.1.1, 203.0.113.7"), 0), "10.0.0.9"); // no proxies declared: socket
+    assert.equal(clientIp(req("1.1.1.1, 203.0.113.7"), 1), "203.0.113.7"); // one ingress: last entry
+    assert.equal(clientIp(req("spoofed, 1.1.1.1, 203.0.113.7"), 1), "203.0.113.7"); // spoofed left part ignored
+    assert.equal(clientIp(req(""), 1), "10.0.0.9");
   });
 });

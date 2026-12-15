@@ -1,6 +1,7 @@
 {{- if .Values.controlPlane.enabled }}
 {{- $cp := .Values.controlPlane }}
-{{- $h2 := not $cp.dbUrl }}
+{{- $cnpg := and .Values.postgres.cnpg.enabled (not $cp.dbUrl) }}
+{{- $h2 := not (or $cp.dbUrl $cnpg) }}
 {{- if and $h2 (gt (int $cp.replicaCount) 1) }}
 {{- fail "controlPlane.dbUrl is empty (H2 file database): use one replica, or set a PostgreSQL URL." }}
 {{- end }}
@@ -12,7 +13,9 @@ metadata:
     {{- include "aegis.cp.selectorLabels" . | nindent 4 }}
     {{- include "aegis.commonLabels" . | nindent 4 }}
 spec:
+  {{- if not $cp.autoscaling.enabled }}
   replicas: {{ $cp.replicaCount }}
+  {{- end }}
   revisionHistoryLimit: 5
   strategy:
     {{- if $h2 }}
@@ -35,6 +38,7 @@ spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets: {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- include "aegis.spread" (include "aegis.cp.selectorLabels" .) | nindent 6 }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -52,8 +56,24 @@ spec:
             - { name: AEGIS_ENGINE_URL, value: "http://{{ include "aegis.fullname" . }}:{{ .Values.service.port }}" }
             - { name: AEGIS_TENANT, value: {{ $cp.tenant | quote }} }
             - { name: AEGIS_ADMIN_USERNAME, value: {{ $cp.adminUsername | quote }} }
+            {{- if .Values.sso.enabled }}
+            - { name: AEGIS_OIDC_ENABLED, value: "true" }
+            - { name: AEGIS_OIDC_ISSUER, value: {{ .Values.sso.issuer | quote }} }
+            - { name: AEGIS_OIDC_CLIENT_ID, value: {{ .Values.sso.clientId | quote }} }
+            - { name: AEGIS_OIDC_GROUPS_CLAIM, value: {{ .Values.sso.groupsClaim | quote }} }
+            - { name: AEGIS_OIDC_ADMIN_GROUPS, value: {{ .Values.sso.adminGroups | quote }} }
+            - { name: AEGIS_OIDC_OPERATOR_GROUPS, value: {{ .Values.sso.operatorGroups | quote }} }
+            - { name: AEGIS_OIDC_DEFAULT_ROLE, value: {{ .Values.sso.defaultRole | quote }} }
+            {{- end }}
             {{- if $cp.dbUrl }}
             - { name: AEGIS_DB_URL, value: {{ $cp.dbUrl | quote }} }
+            {{- else if $cnpg }}
+            # same CloudNativePG cluster as the engine (its tables are prefixed aegis_, no overlap)
+            - { name: AEGIS_DB_URL, value: "jdbc:postgresql://{{ include "aegis.fullname" . }}-pg-rw:5432/{{ .Values.postgres.cnpg.database }}" }
+            - name: AEGIS_DB_USER
+              valueFrom: { secretKeyRef: { name: {{ include "aegis.fullname" . }}-pg-app, key: username } }
+            - name: AEGIS_DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ include "aegis.fullname" . }}-pg-app, key: password } }
             {{- end }}
           envFrom:
             - secretRef: { name: {{ $cp.existingSecret }} }
@@ -119,6 +139,34 @@ spec:
     requests:
       storage: {{ $cp.persistence.size }}
 {{- end }}
+{{- if or (gt (int $cp.replicaCount) 1) $cp.autoscaling.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "aegis.cp.fullname" . }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {{- include "aegis.cp.selectorLabels" . | nindent 6 }}
+{{- end }}
+{{- if $cp.autoscaling.enabled }}
+{{- if $h2 }}{{ fail "controlPlane.autoscaling needs PostgreSQL (dbUrl or postgres.cnpg.enabled)" }}{{ end }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "aegis.cp.fullname" . }}
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: {{ include "aegis.cp.fullname" . }} }
+  minReplicas: {{ $cp.autoscaling.minReplicas }}
+  maxReplicas: {{ $cp.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: {{ $cp.autoscaling.targetCPUUtilizationPercentage }} }
+{{- end }}
 {{- if .Values.networkPolicy.enabled }}
 ---
 # Control plane: called only by the web BFF; calls only the engine (plus DNS and Postgres).
@@ -145,5 +193,8 @@ spec:
             matchLabels: {{- include "aegis.selectorLabels" . | nindent 14 }}
       ports: [{ port: 8080, protocol: TCP }]
     - ports: [{ port: 5432, protocol: TCP }]
+    {{- if .Values.sso.enabled }}
+    - ports: [{ port: 443, protocol: TCP }]    # the identity provider's signing keys (JWKS)
+    {{- end }}
 {{- end }}
 {{- end }}

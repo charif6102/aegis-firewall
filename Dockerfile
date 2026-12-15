@@ -10,7 +10,7 @@ WORKDIR /src
 RUN python -m venv /opt/venv
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN /opt/venv/bin/pip install ".[postgres,otel]"
+RUN /opt/venv/bin/pip install ".[postgres,redis,otel,fast]"
 
 FROM ${PYTHON_IMAGE} AS runtime
 ARG VERSION=0.1.0

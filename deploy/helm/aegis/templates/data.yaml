@@ -1,0 +1,108 @@
+{{- if .Values.postgres.cnpg.enabled }}
+{{- $pg := .Values.postgres.cnpg }}
+# PostgreSQL managed by the CloudNativePG operator: streaming replicas, automatic failover,
+# rolling minor upgrades. CNPG writes the connection secret "<name>-app" (keys: uri, jdbc-uri, ...).
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ include "aegis.fullname" . }}-pg
+  labels: {{- include "aegis.labels" . | nindent 4 }}
+spec:
+  instances: {{ $pg.instances }}
+  primaryUpdateStrategy: unsupervised
+  storage:
+    size: {{ $pg.storageSize }}
+    {{- with $pg.storageClass }}
+    storageClass: {{ . }}
+    {{- end }}
+  bootstrap:
+    initdb:
+      database: {{ $pg.database }}
+      owner: {{ $pg.owner }}
+  postgresql:
+    parameters: {{- toYaml $pg.postgresql | nindent 6 }}
+  affinity:
+    topologyKey: topology.kubernetes.io/zone   # one instance per zone where possible
+  monitoring:
+    enablePodMonitor: {{ .Values.serviceMonitor.enabled }}
+{{- end }}
+{{- if .Values.valkey.enabled }}
+---
+# Valkey (Redis-compatible) for shared rate limits and web sessions. One pod, no persistence:
+# losing it signs users out and resets rate-limit windows, nothing else. Production: managed Redis.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "aegis.fullname" . }}-valkey
+  labels:
+    app.kubernetes.io/name: {{ include "aegis.name" . }}-valkey
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "aegis.name" . }}-valkey
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "aegis.name" . }}-valkey
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: valkey
+          image: {{ .Values.valkey.image }}
+          args: ["--requirepass", "$(VALKEY_PASSWORD)", "--save", "", "--appendonly", "no", "--maxmemory-policy", "volatile-ttl"]
+          env:
+            - name: VALKEY_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ .Values.valkey.existingSecret }}, key: password } }
+          ports: [{ name: redis, containerPort: 6379 }]
+          readinessProbe:
+            exec: { command: ["sh", "-c", "valkey-cli -a \"$VALKEY_PASSWORD\" --no-auth-warning ping | grep -q PONG"] }
+            periodSeconds: 5
+          resources: {{- toYaml .Values.valkey.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts: [{ name: data, mountPath: /data }]
+      volumes: [{ name: data, emptyDir: { sizeLimit: 64Mi } }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "aegis.fullname" . }}-valkey
+spec:
+  selector:
+    app.kubernetes.io/name: {{ include "aegis.name" . }}-valkey
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports: [{ name: redis, port: 6379, targetPort: redis }]
+{{- if .Values.networkPolicy.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "aegis.fullname" . }}-valkey
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "aegis.name" . }}-valkey
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {{- include "aegis.selectorLabels" . | nindent 14 }}
+        - podSelector:
+            matchLabels: {{- include "aegis.worker.selectorLabels" . | nindent 14 }}
+        - podSelector:
+            matchLabels: {{- include "aegis.web.selectorLabels" . | nindent 14 }}
+      ports: [{ port: 6379, protocol: TCP }]
+  egress: []
+{{- end }}
+{{- end }}

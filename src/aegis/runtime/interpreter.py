@@ -232,6 +232,7 @@ class Interpreter:
             tool=tool,
             args={k: v.to_dict() for k, v in args.items()},
             reasons=reasons,
+            tenant=state.tenant,
         )
         await self.store.save_approval(appr)
         state.status = RunStatus.AWAITING_APPROVAL

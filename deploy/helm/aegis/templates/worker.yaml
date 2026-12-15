@@ -1,0 +1,164 @@
+{{- if .Values.worker.enabled }}
+{{- $w := .Values.worker }}
+{{- if and $w.keda.enabled $w.autoscaling.enabled }}
+{{- fail "worker: use either keda.enabled (queue depth) or autoscaling.enabled (CPU), not both" }}
+{{- end }}
+# Queue workers: claim queued runs (FOR UPDATE SKIP LOCKED) and take over runs whose owner died.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "aegis.worker.fullname" . }}
+  labels:
+    {{- include "aegis.worker.selectorLabels" . | nindent 4 }}
+    {{- include "aegis.commonLabels" . | nindent 4 }}
+spec:
+  {{- if not (or $w.autoscaling.enabled $w.keda.enabled) }}
+  replicas: {{ $w.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 25%, maxUnavailable: 0 }
+  selector:
+    matchLabels: {{- include "aegis.worker.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "aegis.worker.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/policies: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: {{ include "aegis.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- include "aegis.spread" (include "aegis.worker.selectorLabels" .) | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      # a stopping worker finishes nothing on purpose: its leases expire and other pods take over
+      terminationGracePeriodSeconds: 20
+      containers:
+        - name: worker
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve", "--host", "0.0.0.0", "--port", "8080"]   # HTTP only for health and metrics
+          ports:
+            - { name: http, containerPort: 8080, protocol: TCP }
+          env:
+            - { name: AEGIS_ROLE, value: worker }
+            - { name: AEGIS_MCP_ENABLED, value: "false" }
+            {{- include "aegis.engineEnv" . | nindent 12 }}
+          envFrom:
+            - secretRef: { name: {{ .Values.secrets.existingSecret }}, optional: true }
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 2
+            failureThreshold: 30
+          resources: {{- toYaml $w.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: policies, mountPath: /app/policies, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: policies
+          configMap: { name: {{ include "aegis.fullname" . }}-policies }
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "aegis.worker.fullname" . }}
+  labels: {{- include "aegis.worker.selectorLabels" . | nindent 4 }}
+spec:
+  maxUnavailable: {{ $w.podDisruptionBudget.maxUnavailable }}
+  selector:
+    matchLabels: {{- include "aegis.worker.selectorLabels" . | nindent 6 }}
+{{- if $w.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "aegis.worker.fullname" . }}
+  labels: {{- include "aegis.worker.selectorLabels" . | nindent 4 }}
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: {{ include "aegis.worker.fullname" . }} }
+  minReplicas: {{ $w.autoscaling.minReplicas }}
+  maxReplicas: {{ $w.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: {{ $w.autoscaling.targetCPUUtilizationPercentage }} }
+{{- end }}
+{{- if $w.keda.enabled }}
+---
+# Scale on the work itself: queued runs per worker pod, read straight from Postgres.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ include "aegis.worker.fullname" . }}
+  labels: {{- include "aegis.worker.selectorLabels" . | nindent 4 }}
+spec:
+  scaleTargetRef: { name: {{ include "aegis.worker.fullname" . }} }
+  minReplicaCount: {{ $w.keda.minReplicas }}
+  maxReplicaCount: {{ $w.keda.maxReplicas }}
+  pollingInterval: 10
+  cooldownPeriod: 120
+  triggers:
+    - type: postgresql
+      metadata:
+        query: "SELECT count(*) FROM aegis_runs WHERE status = 'queued'"
+        targetQueryValue: {{ $w.keda.runsPerReplica | quote }}
+        activationTargetQueryValue: "1"
+      authenticationRef: { name: {{ include "aegis.worker.fullname" . }}-pg }
+---
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: {{ include "aegis.worker.fullname" . }}-pg
+spec:
+  secretTargetRef:
+    - parameter: connection
+      name: {{ include "aegis.storeSecret" . }}
+      key: {{ include "aegis.storeKey" . }}
+{{- end }}
+{{- if .Values.networkPolicy.enabled }}
+---
+# Workers take no traffic except metrics scrapes; they call only the store, Redis, OTEL and model APIs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "aegis.worker.fullname" . }}
+  labels: {{- include "aegis.worker.selectorLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "aegis.worker.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: {{- toYaml .Values.networkPolicy.ingressFrom | nindent 8 }}
+      ports: [{ port: 8080, protocol: TCP }]
+  egress:
+    - ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+    - ports: [{ port: 5432, protocol: TCP }, { port: 6379, protocol: TCP }, { port: 4317, protocol: TCP }, { port: 4318, protocol: TCP }]
+    {{- if .Values.networkPolicy.egressHttps }}
+    - ports: [{ port: 443, protocol: TCP }]
+    {{- end }}
+{{- end }}
+{{- end }}

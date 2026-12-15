@@ -1,0 +1,116 @@
+{{- if and .Values.serviceMonitor.enabled .Values.worker.enabled }}
+# Workers have no Service: scrape the pods directly.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ include "aegis.worker.fullname" . }}
+  labels: {{- include "aegis.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels: {{- include "aegis.worker.selectorLabels" . | nindent 6 }}
+  podMetricsEndpoints:
+    - { port: http, path: /metrics, interval: {{ .Values.serviceMonitor.interval }} }
+{{- end }}
+{{- if .Values.prometheusRules.enabled }}
+{{- $slo := .Values.prometheusRules.availabilitySlo }}
+{{- $budget := subf 1.0 $slo | printf "%.6f" }}
+---
+# SLOs with multi-window, multi-burn-rate alerts (Google SRE workbook, ch. 5):
+# page when the error budget burns 14.4x too fast (2% of a 30-day budget in 1 h), ticket at 6x.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "aegis.fullname" . }}
+  labels: {{- include "aegis.labels" . | nindent 4 }}
+spec:
+  groups:
+    - name: aegis-slo-recording
+      rules:
+        {{- range $w := list "5m" "30m" "1h" "6h" }}
+        - record: aegis:http_error_ratio:rate{{ $w }}
+          expr: |
+            sum(rate(aegis_http_requests_total{status=~"5.."}[{{ $w }}]))
+            /
+            clamp_min(sum(rate(aegis_http_requests_total[{{ $w }}])), 1e-9)
+        {{- end }}
+        - record: aegis:runs:rate5m
+          expr: sum by (status) (rate(aegis_runs_total[5m]))
+        - record: aegis:policy_blocks:rate10m
+          expr: sum by (tool, rule) (rate(aegis_policy_decisions_total{action="deny"}[10m]))
+    - name: aegis-alerts
+      rules:
+        - alert: AegisErrorBudgetBurnFast
+          expr: |
+            aegis:http_error_ratio:rate1h > (14.4 * {{ $budget }})
+            and aegis:http_error_ratio:rate5m > (14.4 * {{ $budget }})
+          labels: { severity: page }
+          annotations:
+            summary: "Aegis is burning its {{ mulf $slo 100 }}% availability budget 14x too fast"
+            description: "5xx ratio {{`{{ $value | humanizePercentage }}`}} over 1h. At this rate the 30-day budget is gone in about 2 days."
+        - alert: AegisErrorBudgetBurnSlow
+          expr: |
+            aegis:http_error_ratio:rate6h > (6 * {{ $budget }})
+            and aegis:http_error_ratio:rate30m > (6 * {{ $budget }})
+          labels: { severity: ticket }
+          annotations:
+            summary: "Aegis is burning its availability budget 6x too fast"
+        - alert: AegisQueueBacklog
+          expr: max(aegis_queue{state="oldest_queued_s"}) > {{ .Values.prometheusRules.maxQueueWaitSeconds }}
+          for: 5m
+          labels: { severity: page }
+          annotations:
+            summary: "Runs wait more than {{ .Values.prometheusRules.maxQueueWaitSeconds }}s for a worker"
+            description: "Oldest queued run: {{`{{ $value | humanizeDuration }}`}}. Check worker scaling (KEDA), the LLM provider and the database."
+        - alert: AegisRunTakeovers
+          expr: sum(increase(aegis_lease_takeovers_total[15m])) > 5
+          labels: { severity: ticket }
+          annotations:
+            summary: "Engine pods are dying mid-run (runs taken over after lease expiry)"
+            description: "{{`{{ $value }}`}} takeovers in 15 min. Look for OOM kills, node drains or probe failures."
+        - alert: AegisLeaseConflicts
+          expr: sum(increase(aegis_leases_lost_total[15m])) > 0
+          labels: { severity: ticket }
+          annotations:
+            summary: "A pod lost a run it was still driving (stalled longer than the lease)"
+            description: "Usually CPU starvation or long GC pauses; raise config.leaseSeconds or the CPU request."
+        - alert: AegisRateLimitDegraded
+          expr: sum(increase(aegis_rate_limit_degraded_total[5m])) > 0
+          for: 5m
+          labels: { severity: ticket }
+          annotations:
+            summary: "Redis is unreachable: rate limits are per pod (looser) until it is back"
+        - alert: AegisAttackCampaign
+          expr: sum(rate(aegis_policy_decisions_total{action="deny"}[10m])) * 600 > {{ .Values.prometheusRules.attackDenialsPer10m }}
+          labels: { severity: security }
+          annotations:
+            summary: "Unusual number of blocked tool calls: likely an injection campaign"
+            description: "{{`{{ $value }}`}} denials in 10 min. Aegis is blocking them; find the source documents or senders (dashboard: blocks by rule)."
+        - alert: AegisPolicyDivergence
+          expr: count(count by (digest) (aegis_policy_info)) > 1
+          for: 5m
+          labels: { severity: page }
+          annotations:
+            summary: "Engine replicas enforce different security policies"
+            description: "{{`{{ $value }}`}} policy versions are live. A reload or ConfigMap update did not reach every pod."
+        - alert: AegisLLMProviderFailing
+          expr: |
+            sum(rate(aegis_runs_total{status="failed"}[15m])) / clamp_min(sum(rate(aegis_runs_total[15m])), 1e-9) > 0.2
+          for: 10m
+          labels: { severity: page }
+          annotations:
+            summary: "More than 20% of runs fail: check the model providers and the fallback chain"
+{{- end }}
+{{- if .Values.grafanaDashboard.enabled }}
+---
+# Picked up by the Grafana sidecar (label grafana_dashboard=1).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "aegis.fullname" . }}-dashboard
+  labels:
+    {{- include "aegis.labels" . | nindent 4 }}
+    grafana_dashboard: "1"
+data:
+  aegis.json: |-
+    {{- .Files.Get "dashboards/aegis.json" | nindent 4 }}
+{{- end }}

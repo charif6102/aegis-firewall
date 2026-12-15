@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
+import contextlib
+import hashlib
 import json
 import logging
+import math
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -27,13 +28,15 @@ from aegis.core.labels import Label, Labeled, Sensitivity
 from aegis.core.plan import Plan
 from aegis.gateway.config import Settings, load_object
 from aegis.gateway.mcp import CURRENT_TENANT
+from aegis.gateway.ratelimit import RateLimiter, build_limiter
 from aegis.observability.metrics import Metrics
 from aegis.observability.tracing import configure_logging, configure_tracing
 from aegis.policy.engine import PolicyEngine
 from aegis.providers.base import FallbackProvider, Provider
 from aegis.replay.engine import fixture_from_events, replay
-from aegis.runtime.agent import Aegis
-from aegis.runtime.state import ApprovalStatus, RunState, RunStatus, new_id
+from aegis.runtime.agent import Aegis, RunBusy
+from aegis.runtime.state import ApprovalStatus, RunState, RunStatus
+from aegis.runtime.worker import RunWorker
 from aegis.store.base import Store, open_store
 from aegis.tools.registry import ToolError, ToolRegistry
 
@@ -139,37 +142,29 @@ def demo_simulator() -> Provider:
 
 
 # --------------------------------------------------------------------------- middleware
-@dataclass
-class _Bucket:
-    tokens: float
-    ts: float
+def hash_key(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
 
 
 class GatewayMiddleware:
     """Request id, auth (API key -> tenant), rate limit, body limit, metrics. Pure ASGI."""
 
-    def __init__(self, app: ASGIApp, settings: Settings, metrics: Metrics) -> None:
+    def __init__(self, app: ASGIApp, settings: Settings, metrics: Metrics, limiter: RateLimiter) -> None:
         self.app = app
         self.s = settings
         self.metrics = metrics
-        self.buckets: dict[str, _Bucket] = {}
+        self.limiter = limiter
+        # Keys are indexed by SHA-256: configure "tenant:sha256=<hex>" to keep plaintext keys out of
+        # config entirely; plaintext entries are hashed here. Lookup is one dict hit, not a scan.
+        self.key_index: dict[str, str] = {}
+        for k, tenant in settings.api_keys.items():
+            digest = k.removeprefix("sha256=").lower() if k.startswith("sha256=") else hash_key(k)
+            self.key_index[digest] = tenant
 
     def _tenant_for(self, key: str) -> str | None:
-        for k, tenant in self.s.api_keys.items():
-            if hmac.compare_digest(k.encode(), key.encode()):
-                return tenant
-        return None
-
-    def _allow(self, tenant: str) -> bool:
-        now = time.monotonic()
-        b = self.buckets.get(tenant) or _Bucket(float(self.s.rate_limit_burst), now)
-        b.tokens = min(self.s.rate_limit_burst, b.tokens + (now - b.ts) * self.s.rate_limit_rps)
-        b.ts = now
-        self.buckets[tenant] = b
-        if b.tokens < 1:
-            return False
-        b.tokens -= 1
-        return True
+        # The lookup is on the SHA-256 of the presented key: an attacker controls neither digest bytes
+        # nor where they differ, so the dict lookup leaks nothing a constant-time compare would hide.
+        return self.key_index.get(hash_key(key))
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -204,9 +199,14 @@ class GatewayMiddleware:
                 tenant = found
             scope.setdefault("state", {})["tenant"] = tenant
             token = CURRENT_TENANT.set(tenant)
-            if not public and not self._allow(tenant):
-                await reject(error(429, "rate_limited", "too many requests"))
-                return
+            if not public:
+                d = await self.limiter.check(tenant)
+                if not d.allowed:
+                    self.metrics.rate_limited.inc(tenant=tenant)
+                    resp = error(429, "rate_limited", "too many requests")
+                    resp.headers["retry-after"] = str(max(1, math.ceil(d.retry_after_s)))
+                    await reject(resp)
+                    return
             if int(headers.get("content-length", "0") or 0) > self.s.max_body_bytes:
                 await reject(error(413, "too_large", "request body too large"))
                 return
@@ -227,6 +227,7 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
     s = settings or Settings.from_env()
     metrics = aegis.metrics if aegis else Metrics()
     holder: dict[str, Any] = {"aegis": aegis, "tasks": set(), "ready": aegis is not None}
+    limiter = build_limiter(s.redis_url, s.rate_limit_rps, s.rate_limit_burst, metrics)
 
     def get_aegis() -> Aegis:
         a = holder["aegis"]
@@ -267,20 +268,45 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
                 lists = load_object(s.lists) if s.lists else None
                 planner = build_provider(s.planner)
                 quarantine = build_provider(s.quarantine) if s.quarantine else planner
-                holder["aegis"] = Aegis(registry, policy, store, planner, quarantine, metrics, lists)
+                holder["aegis"] = Aegis(
+                    registry, policy, store, planner, quarantine, metrics, lists, lease_s=s.lease_seconds
+                )
                 holder["policy_path"] = s.policy_path
                 for issue in policy.lint(registry.all(), await _lists_for(get_aegis(), "default")):
                     log.warning("policy lint: %s", issue)
             if mcp_server is not None:
                 await stack.enter_async_context(mcp_server.session_manager.run())
+            a = get_aegis()
+            _load_policy(a)  # also publishes the digest this pod enforces
+            a.store.add_listener(_hub_dispatch)
+            stop = asyncio.Event()
+            if s.role in ("all", "worker") and s.retention_days > 0:
+                spawn(_retention_loop(a, s.retention_days, stop))
+            if s.role in ("all", "worker"):
+                # also takes over runs whose owner died (expired lease): crash recovery is continuous
+                worker = RunWorker(a, a.owner, s.worker_concurrency, s.lease_seconds)
+                spawn(worker.run(stop))
             holder["ready"] = True
-            if s.resume_on_start:
-                await _resume_interrupted(get_aegis(), holder)
-            log.info("aegis gateway ready", extra={"fields": {"version": __version__}})
+            log.info(
+                "aegis gateway ready",
+                extra={"fields": {"version": __version__, "role": s.role, "owner": a.owner}},
+            )
             yield
             holder["ready"] = False
+            stop.set()
+            await limiter.close()
             for t in list(holder["tasks"]):
                 t.cancel()
+
+    # run id -> events waiting for news about that run (one LISTEN connection per process feeds them all)
+    watchers: dict[str, set[asyncio.Event]] = {}
+
+    def _hub_dispatch(channel: str, payload: str) -> None:
+        if channel == "run":
+            for ev in watchers.get(payload, ()):
+                ev.set()
+        elif channel == "policy" and holder["aegis"] is not None and holder.get("policy_digest") != payload:
+            spawn(_follow_policy(payload))
 
     def spawn(coro: Awaitable[Any]) -> None:
         task = asyncio.ensure_future(coro)
@@ -315,20 +341,23 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
         return JSONResponse({"ready": ok}, status_code=200 if ok else 503)
 
     async def metrics_ep(_: Request) -> Response:
+        a = holder["aegis"]
+        if a is not None:
+            with contextlib.suppress(Exception):
+                for k, v in (await a.store.queue_stats()).items():
+                    metrics.queue.set(v, state=k)
         return PlainTextResponse(metrics.render(), media_type="text/plain; version=0.0.4")
 
     async def create_run(request: Request) -> Response:
         req: RunRequest = await body(request, RunRequest)
         a = get_aegis()
         plan = Plan.model_validate(req.plan) if req.plan else None
+        st = await a.submit(req.request, tenant=tenant(request), plan=plan, wait=req.wait)
         if req.wait:
-            st = await a.run(req.request, tenant=tenant(request), plan=plan)
             return JSONResponse(st.public_view(), status_code=200)
-        # Fire and forget: the run id is fixed now, the work happens in the background.
-        run_id = new_id("run")
-        spawn(a.run(req.request, tenant=tenant(request), plan=plan, run_id=run_id))
+        # Queued durably: any worker process picks it up, even if this one dies right now.
         return JSONResponse(
-            {"id": run_id, "status": "accepted"}, status_code=202, headers={"location": f"/v1/runs/{run_id}"}
+            {"id": st.id, "status": "queued"}, status_code=202, headers={"location": f"/v1/runs/{st.id}"}
         )
 
     async def list_runs(request: Request) -> Response:
@@ -350,23 +379,39 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
         store = get_aegis().store
 
         async def gen() -> AsyncIterator[dict[str, str]]:
-            sent = 0
-            while True:
-                evs = await store.get_events(st.id)
-                for e in evs[sent:]:
-                    yield {"event": e["type"], "data": json.dumps(e, default=str)}
-                sent = len(evs)
-                cur = await store.get_run(st.id)
-                if cur is None or cur.status.terminal or cur.status is RunStatus.AWAITING_APPROVAL:
-                    yield {"event": "end", "data": json.dumps({"status": cur.status.value if cur else None})}
-                    return
-                await asyncio.sleep(0.25)
+            # Woken by store notifications (Postgres NOTIFY), not by polling; a slow safety re-check
+            # covers a dropped LISTEN connection.
+            news = asyncio.Event()
+            watchers.setdefault(st.id, set()).add(news)
+            try:
+                sent = 0
+                while True:
+                    news.clear()
+                    evs = await store.get_events(st.id)
+                    for e in evs[sent:]:
+                        yield {"event": e["type"], "data": json.dumps(e, default=str)}
+                    sent = len(evs)
+                    cur = await store.get_run(st.id)
+                    if cur is None or cur.status.terminal or cur.status is RunStatus.AWAITING_APPROVAL:
+                        yield {"event": "end", "data": json.dumps({"status": cur.status.value if cur else None})}
+                        return
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(news.wait(), 5.0)
+            finally:
+                ws = watchers.get(st.id)
+                if ws is not None:
+                    ws.discard(news)
+                    if not ws:
+                        watchers.pop(st.id, None)
 
         return EventSourceResponse(gen())
 
     async def resume_run(request: Request) -> Response:
         st = await owned_run(request)
-        return JSONResponse((await get_aegis().resume(st.id)).public_view())
+        try:
+            return JSONResponse((await get_aegis().resume(st.id)).public_view())
+        except RunBusy:
+            return error(409, "busy", "another engine process is driving this run")
 
     async def replay_ep(request: Request) -> Response:
         st = await owned_run(request)
@@ -381,13 +426,9 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
     async def list_approvals(request: Request) -> Response:
         raw = request.query_params.get("status", "pending")
         status = None if raw == "all" else ApprovalStatus(raw)
-        items = await get_aegis().store.list_approvals(status)
-        mine = []
-        for ap in items:
-            run = await get_aegis().store.get_run(ap.run_id)
-            if run and run.tenant == tenant(request):
-                mine.append(ap.to_dict())
-        return JSONResponse({"approvals": mine})
+        limit = min(int(request.query_params.get("limit", "100")), 500)
+        items = await get_aegis().store.list_approvals(status, limit, tenant=tenant(request))
+        return JSONResponse({"approvals": [ap.to_dict() for ap in items]})
 
     async def decide(request: Request) -> Response:
         req: DecisionRequest = await body(request, DecisionRequest)
@@ -431,16 +472,40 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
         return JSONResponse(a.policy.evaluate(spec, args, lists).to_dict())
 
     async def reload_policy(_: Request) -> Response:
+        """Reload here, then tell every other replica to reload too (NOTIFY). Each pod exports the
+        digest it enforces (aegis_policy_info), so a divergence between replicas is visible and alerted."""
         a = get_aegis()
-        path = holder.get("policy_path") or s.policy_path
         try:
-            new = PolicyEngine.from_path(path)
+            digest = _load_policy(a)
         except Exception as e:  # noqa: BLE001
             return error(400, "invalid_policy", str(e)[:1000])
+        await a.store.notify("policy", digest)
+        lint = a.policy.lint(a.registry.all(), await _lists_for(a, "default"))
+        return JSONResponse({"reloaded": True, "digest": digest, "rules": len(a.policy.doc.rules), "lint": lint})
+
+    def _load_policy(a: Aegis) -> str:
+        path = holder.get("policy_path") or s.policy_path
+        new = PolicyEngine.from_path(path)
+        digest = policy_digest(path)
         a.policy = new
         a.interpreter.policy = new
-        lint = new.lint(a.registry.all(), await _lists_for(a, "default"))
-        return JSONResponse({"reloaded": True, "rules": len(new.doc.rules), "lint": lint})
+        metrics.policy_info.clear()
+        metrics.policy_info.set(1, digest=digest)
+        holder["policy_digest"] = digest
+        return digest
+
+    async def _follow_policy(target: str) -> None:
+        # another replica reloaded: our copy of the ConfigMap may lag by up to a minute, so retry
+        a = get_aegis()
+        for attempt in range(13):
+            try:
+                if _load_policy(a) == target:
+                    log.info("policy reloaded after a peer's reload", extra={"fields": {"digest": target}})
+                    return
+            except Exception as e:  # noqa: BLE001
+                log.warning("policy reload failed: %s", e)
+            await asyncio.sleep(min(2.0 * (attempt + 1), 10.0))
+        log.error("policy differs from the peer's after 2 minutes", extra={"fields": {"expected": target}})
 
     def wrap(fn: Callable[[Request], Awaitable[Response]]) -> Callable[[Request], Awaitable[Response]]:
         async def inner(request: Request) -> Response:
@@ -563,7 +628,7 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
     app.state.holder = holder
     if s.require_auth and not s.api_keys:
         log.warning("AEGIS_REQUIRE_AUTH is on but no AEGIS_API_KEYS are set: every request will be refused")
-    app.add_middleware(GatewayMiddleware, settings=s, metrics=metrics)
+    app.add_middleware(GatewayMiddleware, settings=s, metrics=metrics, limiter=limiter)
     return app
 
 
@@ -581,16 +646,6 @@ class _TooLarge(Exception):
 
 async def _lists_for(a: Aegis, tenant: str) -> dict[str, list[str]]:
     return await a.interpreter._lists(tenant)
-
-
-async def _resume_interrupted(a: Aegis, holder: dict[str, Any]) -> None:
-    """Crash recovery: runs left in RUNNING by a dead process continue from their checkpoint."""
-    for st in await a.store.list_runs(limit=500):
-        if st.status is RunStatus.RUNNING and st.plan is not None:
-            log.info("resuming interrupted run", extra={"fields": {"run_id": st.id, "step": st.next_step}})
-            task = asyncio.ensure_future(a.resume(st.id))
-            holder["tasks"].add(task)
-            task.add_done_callback(holder["tasks"].discard)
 
 
 async def _attach_upstreams(registry: ToolRegistry, path: str, stack: AsyncExitStack) -> None:
@@ -630,3 +685,30 @@ def __getattr__(name: str) -> Any:
     if name == "app":
         return create_app()
     raise AttributeError(name)
+
+
+def policy_digest(path: str) -> str:
+    """Content digest of a policy file or directory (what the pod actually enforces)."""
+    import hashlib
+
+    p = Path(path)
+    files = sorted(f for f in p.rglob("*") if f.is_file()) if p.is_dir() else [p]
+    h = hashlib.sha256()
+    for f in files:
+        h.update(f.name.encode())
+        h.update(f.read_bytes())
+    return h.hexdigest()[:16]
+
+
+async def _retention_loop(a: Aegis, days: float, stop: asyncio.Event, every_s: float = 600.0) -> None:
+    """Delete finished runs older than ``days`` in batches of 500, every ``every_s``. Many pods may run it."""
+    while not stop.is_set():
+        try:
+            cutoff = time.time() - days * 86400
+            while (n := await a.store.purge(cutoff, 500)) > 0:
+                a.metrics.purged_runs.inc(n)
+                await asyncio.sleep(0.2)  # leave room for live traffic between batches
+        except Exception as e:  # noqa: BLE001
+            log.warning("retention purge failed: %s", e)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), every_s)

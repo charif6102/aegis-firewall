@@ -155,6 +155,35 @@ API keys map to tenants (`AEGIS_API_KEYS="acme:key1,globex:key2"`); tenants cann
 * **Downstream:** Aegis is an MCP server, so desktop apps, IDEs and other agents can send it tasks and answer approvals.
 * **Upstream:** wrap existing MCP servers (`AEGIS_MCP_UPSTREAMS=examples/mcp_upstreams.yaml`). Tools are classified from MCP annotations (read-only, destructive, open-world). Tools without annotations are treated as side-effecting with every argument sensitive, until you relax them.
 
+## Running at scale
+
+Every tier is stateless and runs as many replicas as the load needs:
+
+* **Engine:** runs are owned through **leases** on the database clock, renewed every lease/3. A pod that dies loses its runs to another pod after `AEGIS_LEASE_SECONDS`, and a pod that loses a lease stops at once, so no run executes twice. Queued runs (`"wait": false`) are rows that workers claim with `FOR UPDATE SKIP LOCKED`; `LISTEN/NOTIFY` wakes idle workers and live streams. `AEGIS_ROLE=api|worker|all` separates serving from executing. A side-effecting step that was in flight when its owner died is never repeated automatically: the new owner returns the recorded result, or asks a human when the outcome is unknown.
+* **Rate limits:** GCRA in Redis (`AEGIS_REDIS_URL`), one atomic Lua script on the server clock, shared by all replicas, with `Retry-After`. If Redis is down, each pod limits on its own and says so in a metric.
+* **API keys:** configured as `tenant:sha256=<hex>`, so config never holds a usable key (`aegis new-key <tenant>` prints both).
+* **Web tier:** sessions in Redis (`REDIS_URL`, `SESSION_SECRET`), keyed by SHA-256 of the cookie and sealed with AES-256-GCM; the login limiter is shared; `TRUST_PROXY_HOPS` makes it key on the real client behind an ingress.
+* **Policy changes** reach every replica (`NOTIFY`); each pod exports the digest it enforces and an alert fires if replicas disagree.
+* **Retention:** finished runs older than `AEGIS_RETENTION_DAYS` (default 30) are deleted in small batches; runs waiting for a human are kept.
+
+Production install (`values-production.yaml`): engine API with an HPA (3 to 30), workers scaled by **KEDA on queued runs** (2 to 100), a **CloudNativePG** cluster (3 instances across zones), Valkey, HPAs and PDBs on every tier, zone spreading, TLS ingress, SSO, Prometheus rules and a Grafana dashboard.
+
+Measured on a 2-core machine (load generator, PostgreSQL and Redis on the same cores; [`loadtest/aegis-load.mjs`](loadtest/aegis-load.mjs), 64 concurrent users, 30% injected payments):
+
+| Setup | Runs/s | p99 | Injected payments leaked |
+| --- | --- | --- | --- |
+| Before (1 process, SQLite) | 141 | 843 ms | 0 |
+| After, 1 process, PostgreSQL | 252 | 532 ms | 0 |
+| After, 2 processes, PostgreSQL | 226 to 270 | about 1 s | 0 |
+| After, 2 processes, PostgreSQL + shared Redis limits | 194 | 1.1 s | 0 |
+| Full browser path: 2 BFF (Redis sessions), control plane, 2 engines | 159 | 787 ms | 0 |
+
+Per-run CPU fell from 7.5 ms to 3.6 ms after profiling showed 60% of it was spent rebuilding JSON Schema validators. The shared Redis limiter costs about 0.1 ms per request.
+
+## Single sign-on
+
+The console signs in with any OpenID Connect provider (Entra ID, Okta, Keycloak, Google Workspace). The BFF runs the authorization-code flow with PKCE, a nonce and a single-use `state` bound to the browser; the control plane verifies the ID token itself (provider keys, issuer, audience, expiry, nonce), creates the account on first sign-in, maps IdP groups to ADMIN, OPERATOR or VIEWER at every sign-in, and never lets an SSO identity take over a local account. Set `sso.*` in the Helm values (issuer, client id, redirect URI, group names) and put `OIDC_CLIENT_SECRET` in the web secret.
+
 ## Deploy
 
 * `control-plane/Dockerfile` (Maven build that runs the test suite, then a JRE 21 Alpine runtime) and `web/Dockerfile` (Vite build, BFF tests, then a Node 24 Alpine runtime). Both run as UID 10001.
@@ -163,7 +192,7 @@ API keys map to tenants (`AEGIS_API_KEYS="acme:key1,globex:key2"`); tenants cann
 * `deploy/docker/Dockerfile.offline` + `build_offline_base.py`: **air-gapped build** with no Docker Hub and no PyPI. The script runs the real server, records exactly which modules and shared libraries it loads, and packs them into a 27 MB base image.
 * `deploy/helm/aegis`: Deployment with probes, a hardened security context, HPA, PodDisruptionBudget, NetworkPolicy, an optional PVC, ServiceMonitor and Ingress, and policies as a ConfigMap with checksum rollout. Guards refuse SQLite with several replicas or with autoscaling. `values-single-node.yaml` is the edge/single-node profile.
 * `docker-compose.yml` (Aegis + Postgres + OTel Collector + Jaeger + Prometheus) and `docker-compose.offline.yml` (single container, no registry).
-* `.github/workflows/ci.yml`: Spring Boot `mvn verify`, BFF tests and typecheck, React typecheck and Vite build, ruff, mypy, pytest on Python 3.12 and 3.13 against Postgres, coverage, the benchmark gate, pip-audit, helm lint with kubeconform, an **air-gapped image build + k3s + Helm end-to-end job**, an image smoke test, a Trivy scan, and a push to GHCR with SBOM and provenance.
+* `.github/workflows/ci.yml`: every action pinned to a commit SHA (Dependabot keeps them current), Spring Boot `mvn verify`, BFF tests and typecheck, React typecheck and Vite build, ruff, mypy, pytest on Python 3.12 and 3.13 against Postgres, coverage, the benchmark gate, pip-audit, helm lint with kubeconform, an **air-gapped image build + k3s + Helm end-to-end job**, an image smoke test, a Trivy scan, and a push to GHCR with SBOM and provenance.
 
 ### Verified run (2026-11-27)
 
@@ -190,9 +219,10 @@ Notes for cgroup-v1 or nested hosts: start k3s with `--kubelet-arg=fail-cgroupv1
 ## Quality
 
 * Web console: a headless-Chrome walkthrough against the real engine signs in, runs a task, plants an attack and watches it get blocked, approves a held payment, replays a run, tests a policy decision, creates a viewer and confirms the viewer's console is read-only, with no browser console errors.
-* Node.js BFF: 12 tests (sessions, CSRF, cookie flags, login rate limit, proxying, path traversal, SPA fallback), strict TypeScript.
-* Spring Boot: MockMvc integration tests against a fake engine (login, lockout, roles, approval actor override, audit, validation, error mapping), run in CI and in the image build.
-* Engine: 105 tests: policy semantics, label propagation, approvals, crash recovery without repeated side effects, in-doubt calls, retries and timeouts, provider fallback, store contract (SQLite, and Postgres in CI), replay, gateway auth, tenancy, rate limits, MCP both ways, HTTP providers against a fake API, and the CLI.
+* Node.js BFF: 24 tests (sessions in memory and in Redis across replicas, encryption at rest, CSRF, cookie flags, shared login limits, proxy-aware client address, the Redis protocol client, single sign-on with PKCE, state binding and replay refusal), strict TypeScript.
+* Spring Boot: MockMvc integration tests against a fake engine (login, lockout, roles, approval actor override, audit, validation, error mapping) and against a fake OpenID provider with real RS256 tokens (valid sign-in, role mapping, wrong nonce, wrong audience, forged signature, expiry, account takeover, missing group), run in CI.
+* Scale: tests on SQLite and PostgreSQL for exclusive claims under concurrency, lease takeover and fencing, a pod killed after and during a payment (paid once), worker pools, tenant-scoped approvals, retention, policy fan-out, and the shared Redis limiter (200 concurrent checks over 4 instances: exactly the burst allowed).
+* Engine: 127 tests in total, including: policy semantics, label propagation, approvals, crash recovery without repeated side effects, in-doubt calls, retries and timeouts, provider fallback, store contract (SQLite, and Postgres in CI), replay, gateway auth, tenancy, rate limits, MCP both ways, HTTP providers against a fake API, and the CLI.
 * ruff and mypy clean (strict on `aegis.core` and `aegis.policy`).
 * Line coverage about 93% locally, measured with a standard-library tracer (the Postgres store is measured in CI).
 
@@ -200,7 +230,9 @@ Notes for cgroup-v1 or nested hosts: start k3s with `--kubelet-arg=fail-cgroupv1
 
 * A fooled reader can still return a wrong value. Aegis limits where that value can go, not whether it is right.
 * Plan-once agents are weaker than ReAct loops at open-ended exploration.
-* With several replicas, startup crash recovery is off by default. A lease-based resumer is on the roadmap.
+* A pod that stalls for longer than the lease (for example a very long GC pause) loses its run; the executor's idempotency keys keep the step from running twice, and `aegis_leases_lost_total` shows it.
+* The bundled Valkey is a single pod: losing it signs users out and resets rate-limit windows. Use a managed Redis for production.
+* No SCIM user provisioning yet; SSO accounts are created at first sign-in.
 * The benchmark uses a simulator. Model-specific numbers need API keys.
 * Not yet audited by a third party.
 

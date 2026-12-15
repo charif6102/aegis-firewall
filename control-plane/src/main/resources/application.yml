@@ -47,3 +47,13 @@ aegis:
     admin-password: ${AEGIS_ADMIN_PASSWORD:}
     tenant: ${AEGIS_TENANT:acme}
     engine-api-key: ${AEGIS_ENGINE_API_KEY:}
+  oidc:
+    enabled: ${AEGIS_OIDC_ENABLED:false}
+    issuer: ${AEGIS_OIDC_ISSUER:}
+    client-id: ${AEGIS_OIDC_CLIENT_ID:}
+    username-claim: ${AEGIS_OIDC_USERNAME_CLAIM:preferred_username}
+    groups-claim: ${AEGIS_OIDC_GROUPS_CLAIM:groups}
+    admin-groups: ${AEGIS_OIDC_ADMIN_GROUPS:}
+    operator-groups: ${AEGIS_OIDC_OPERATOR_GROUPS:}
+    default-role: ${AEGIS_OIDC_DEFAULT_ROLE:VIEWER}
+    tenant: ${AEGIS_OIDC_TENANT:}

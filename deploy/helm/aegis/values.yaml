@@ -27,9 +27,11 @@ config:
   rateLimitBurst: 40
   logLevel: INFO
   mcpAllowedHosts: ""        # e.g. "aegis.example.com" to enable DNS-rebinding protection
-  # Startup crash recovery resumes RUNNING runs. Keep it off with several replicas
-  # until a lease-based resumer is enabled, or two pods may resume the same run.
-  resumeOnStart: false
+  # all: this deployment serves the API and works the queue; api: serves only (use with worker.enabled)
+  role: all
+  workerConcurrency: 16      # runs one pod drives at once
+  leaseSeconds: 30           # a silent pod's runs are taken over after this long (crash recovery)
+  retentionDays: 30          # finished runs (and events, approvals) older than this are deleted; 0 = never
   otelEndpoint: ""           # e.g. http://otel-collector.observability:4318
 
 # Policies ship as a ConfigMap; editing it rolls the pods (checksum annotation).
@@ -52,6 +54,55 @@ policies:
         match: { effect: [financial] }
         when: { arg_gt: { arg: amount, value: 1000 } }
         action: approve
+
+# Shared rate limits across replicas (Redis or Valkey). Empty = per-pod limits.
+redis:
+  url: ""                    # inline URL (dev only)
+  existingSecret: ""         # secret holding the URL, e.g. redis://:password@host:6379/0
+  urlKey: AEGIS_REDIS_URL
+
+# Separate queue workers (role=worker): scale run execution independently of the API.
+worker:
+  enabled: false
+  replicaCount: 2
+  resources:
+    requests: { cpu: 250m, memory: 256Mi }
+    limits: { memory: 512Mi }
+  autoscaling:
+    enabled: false           # CPU-based HPA
+    minReplicas: 2
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 70
+  keda:
+    enabled: false           # scale on queue depth instead (needs KEDA installed); replaces the HPA
+    minReplicas: 1
+    maxReplicas: 50
+    runsPerReplica: 32       # target queued runs per worker pod
+  podDisruptionBudget:
+    maxUnavailable: 1
+
+# Bundled PostgreSQL through the CloudNativePG operator (needs the operator installed).
+postgres:
+  cnpg:
+    enabled: false
+    instances: 3             # 1 primary + 2 synchronous-capable replicas, automatic failover
+    storageSize: 20Gi
+    storageClass: ""
+    database: aegis
+    owner: aegis
+    postgresql:
+      max_connections: "300"
+      shared_buffers: 512MB
+
+# Bundled Valkey (Redis-compatible) for rate limits and web sessions. Single pod: for production
+# prefer a managed Redis/Valkey and set redis.existingSecret / web.existingSecret instead.
+valkey:
+  enabled: false
+  image: valkey/valkey:8-alpine
+  existingSecret: aegis-valkey   # key: password
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { memory: 256Mi }
 
 # Volume for /data. Needed when the store is SQLite (single replica); not needed with Postgres.
 persistence:
@@ -96,10 +147,24 @@ networkPolicy:
   egressHttps: true
   # With controlPlane.enabled: only control-plane pods may call the engine (ingressFrom is ignored).
   engineOnlyFromControlPlane: true
+  # Who may scrape metrics when the engine only accepts the control plane (empty: nobody)
+  monitoringFrom:
+    - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: monitoring } }
 
 serviceMonitor:
   enabled: false
   interval: 15s
+
+# Prometheus Operator rules: SLO recording rules and burn-rate, backlog, takeover and attack alerts.
+prometheusRules:
+  enabled: false
+  availabilitySlo: 0.999        # share of API requests that must not fail with 5xx (30-day window)
+  maxQueueWaitSeconds: 60       # page if the oldest queued run waits longer than this for 5 min
+  attackDenialsPer10m: 50       # "injection campaign" threshold
+
+# Grafana dashboard as a ConfigMap for the Grafana sidecar.
+grafanaDashboard:
+  enabled: false
 
 serviceAccount:
   create: true
@@ -120,6 +185,11 @@ controlPlane:
   # (and AEGIS_DB_USER / AEGIS_DB_PASSWORD in the secret) for more replicas.
   dbUrl: ""
   replicaCount: 1
+  autoscaling:
+    enabled: false           # needs PostgreSQL (dbUrl or postgres.cnpg.enabled)
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 70
   persistence:
     enabled: true
     size: 1Gi
@@ -128,6 +198,20 @@ controlPlane:
     requests: { cpu: 200m, memory: 384Mi }
     limits: { memory: 640Mi }
 
+# Single sign-on (OpenID Connect): Entra ID, Okta, Keycloak, Google Workspace...
+# Register a web app at the provider with redirect URI https://<host>/bff/oidc/callback and put the
+# client secret in web.existingSecret as OIDC_CLIENT_SECRET. Roles come from the token's groups.
+sso:
+  enabled: false
+  issuer: ""                 # e.g. https://login.microsoftonline.com/<tenant-id>/v2.0
+  clientId: ""
+  redirectUri: ""            # https://aegis.example.com/bff/oidc/callback
+  scopes: "openid profile email"
+  groupsClaim: groups
+  adminGroups: ""            # comma list of IdP groups mapped to ADMIN
+  operatorGroups: ""         # ... to OPERATOR
+  defaultRole: NONE          # everyone else: VIEWER, or NONE to refuse
+
 # Node.js BFF serving the React app: browser sessions (HttpOnly cookie + CSRF), proxies /api to the control plane.
 web:
   enabled: false
@@ -135,9 +219,16 @@ web:
     repository: ghcr.io/your-org/aegis-web
     tag: ""
     pullPolicy: IfNotPresent
-  replicaCount: 1        # sessions are in memory: keep 1, or use sticky sessions
+  replicaCount: 1        # more than 1 needs shared sessions: existingSecret or valkey.enabled
   cookieSecure: true     # set false only when serving plain http (e.g. kubectl port-forward)
   sessionTtlMinutes: 480
+  trustProxyHops: 0      # load balancers in front whose X-Forwarded-For is trusted (1 behind an ingress)
+  existingSecret: ""     # secret with REDIS_URL and SESSION_SECRET (32+ chars) for shared sessions
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
   service:
     type: ClusterIP
     port: 80
@@ -150,6 +241,9 @@ nodeSelector: {}
 tolerations: []
 affinity: {}
 topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
   - maxSkew: 1
     topologyKey: kubernetes.io/hostname
     whenUnsatisfiable: ScheduleAnyway

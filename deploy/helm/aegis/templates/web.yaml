@@ -3,6 +3,9 @@
 {{- fail "web.enabled needs controlPlane.enabled: the web app talks only to the control plane." }}
 {{- end }}
 {{- $w := .Values.web }}
+{{- if and (or (gt (int $w.replicaCount) 1) $w.autoscaling.enabled) (not (or $w.existingSecret $.Values.valkey.enabled)) }}
+{{- fail "web: several replicas share sessions through Redis: set web.existingSecret (REDIS_URL, SESSION_SECRET) or valkey.enabled" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -11,7 +14,9 @@ metadata:
     {{- include "aegis.web.selectorLabels" . | nindent 4 }}
     {{- include "aegis.commonLabels" . | nindent 4 }}
 spec:
+  {{- if not $w.autoscaling.enabled }}
   replicas: {{ $w.replicaCount }}
+  {{- end }}
   revisionHistoryLimit: 5
   selector:
     matchLabels: {{- include "aegis.web.selectorLabels" . | nindent 6 }}
@@ -23,6 +28,7 @@ spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets: {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- include "aegis.spread" (include "aegis.web.selectorLabels" .) | nindent 6 }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -39,6 +45,24 @@ spec:
             - { name: CONTROL_PLANE_URL, value: "http://{{ include "aegis.cp.fullname" . }}:8081" }
             - { name: COOKIE_SECURE, value: {{ $w.cookieSecure | quote }} }
             - { name: SESSION_TTL_MINUTES, value: {{ $w.sessionTtlMinutes | quote }} }
+            - { name: TRUST_PROXY_HOPS, value: {{ $w.trustProxyHops | quote }} }
+            {{- if .Values.sso.enabled }}
+            - { name: OIDC_ISSUER, value: {{ required "sso.issuer is required" .Values.sso.issuer | quote }} }
+            - { name: OIDC_CLIENT_ID, value: {{ required "sso.clientId is required" .Values.sso.clientId | quote }} }
+            - { name: OIDC_REDIRECT_URI, value: {{ required "sso.redirectUri is required" .Values.sso.redirectUri | quote }} }
+            - { name: OIDC_SCOPES, value: {{ .Values.sso.scopes | quote }} }
+            {{- end }}
+            {{- if and .Values.valkey.enabled (not $w.existingSecret) }}
+            - name: VALKEY_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ .Values.valkey.existingSecret }}, key: password } }
+            - { name: REDIS_URL, value: "redis://:$(VALKEY_PASSWORD)@{{ include "aegis.fullname" . }}-valkey:6379/1" }
+            - name: SESSION_SECRET
+              valueFrom: { secretKeyRef: { name: {{ .Values.valkey.existingSecret }}, key: session-secret } }
+            {{- end }}
+          {{- if $w.existingSecret }}
+          envFrom:
+            - secretRef: { name: {{ $w.existingSecret }} }   # REDIS_URL, SESSION_SECRET
+          {{- end }}
           readinessProbe:
             httpGet: { path: /readyz, port: http }   # ready only when the control plane answers
             periodSeconds: 5
@@ -92,5 +116,36 @@ spec:
         - podSelector:
             matchLabels: {{- include "aegis.cp.selectorLabels" . | nindent 14 }}
       ports: [{ port: 8081, protocol: TCP }]
+    - ports: [{ port: 6379, protocol: TCP }]   # shared sessions
+    {{- if .Values.sso.enabled }}
+    - ports: [{ port: 443, protocol: TCP }]    # the identity provider (discovery, token endpoint)
+    {{- end }}
+{{- end }}
+{{- if or (gt (int $w.replicaCount) 1) $w.autoscaling.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "aegis.web.fullname" . }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {{- include "aegis.web.selectorLabels" . | nindent 6 }}
+{{- end }}
+{{- if $w.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "aegis.web.fullname" . }}
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: {{ include "aegis.web.fullname" . }} }
+  minReplicas: {{ $w.autoscaling.minReplicas }}
+  maxReplicas: {{ $w.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: {{ $w.autoscaling.targetCPUUtilizationPercentage }} }
 {{- end }}
 {{- end }}

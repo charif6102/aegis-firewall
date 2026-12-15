@@ -185,3 +185,7 @@ pre { background: #0f172a; color: #e2e8f0; padding: 10px 12px; border-radius: 8p
 .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid rgba(79, 70, 229, .3); border-top-color: var(--brand); border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -2px; }
 .btn.primary .spinner { border-color: rgba(255, 255, 255, .45); border-top-color: #fff; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+.btn.sso { display: flex; justify-content: center; text-decoration: none; }
+.divider { display: flex; align-items: center; gap: 10px; color: var(--muted, #6b7280); font-size: 12px; margin: 4px 0; }
+.divider::before, .divider::after { content: ""; flex: 1; border-top: 1px solid var(--border, #e5e7eb); }

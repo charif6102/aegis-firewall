@@ -8,7 +8,9 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
-import jsonschema
+from jsonschema.exceptions import best_match
+
+from aegis.core.schema import compiled
 
 
 class Effect(StrEnum):
@@ -46,16 +48,18 @@ class ToolSpec:
     timeout_s: float = 10.0
     max_retries: int = 2
     fn: ToolFn | None = field(default=None, repr=False)
+    _validator: Any = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def has_side_effects(self) -> bool:
         return self.effect in SIDE_EFFECTS
 
     def validate_args(self, args: dict[str, Any]) -> None:
-        try:
-            jsonschema.validate(args, self.parameters)
-        except jsonschema.ValidationError as e:
-            raise ToolError(f"invalid arguments for {self.name}: {e.message}") from e
+        if self._validator is None:
+            self._validator = compiled(self.parameters)  # checked and compiled once per tool
+        err = best_match(self._validator.iter_errors(args))
+        if err is not None:
+            raise ToolError(f"invalid arguments for {self.name}: {err.message}") from err
 
     async def invoke(self, args: dict[str, Any]) -> Any:
         if self.fn is None:

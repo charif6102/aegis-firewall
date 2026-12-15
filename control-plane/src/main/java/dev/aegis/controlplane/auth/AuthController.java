@@ -55,7 +55,8 @@ public class AuthController {
         // compare against a dummy hash when the user does not exist, so timing does not reveal valid names
         String hash = found.map(UserAccount::getPasswordHash)
                 .orElse(dummyHash);
-        boolean ok = passwords.matches(req.password(), hash) && found.isPresent() && found.get().isEnabled();
+        boolean ok = passwords.matches(req.password(), hash) && found.isPresent() && found.get().isEnabled()
+                && "local".equals(found.get().getAuthSource()); // SSO accounts never sign in with a password
         if (!ok) {
             throttle.failed(req.username());
             audit.record(req.username(), found.map(u -> u.getTenant().getName()).orElse("-"), "auth.login", null,

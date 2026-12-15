@@ -1,4 +1,4 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import { auth } from "../api";
 import type { User } from "../types";
 
@@ -7,6 +7,14 @@ export function Login({ onSignedIn }: { onSignedIn: (u: User) => void }) {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [sso, setSso] = useState(false);
+
+  useEffect(() => {
+    void auth.ssoAvailable().then(setSso);
+    // the BFF sends failed single sign-on attempts back here as #/login?sso=<reason>
+    const reason = new URLSearchParams(window.location.hash.split("?")[1] ?? "").get("sso");
+    if (reason) setError(SSO_ERRORS[reason] ?? `Single sign-on failed (${reason}).`);
+  }, []);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -32,6 +40,14 @@ export function Login({ onSignedIn }: { onSignedIn: (u: User) => void }) {
           </div>
         </div>
         <p className="muted">Sign in to run agent tasks, review held actions and see every decision Aegis made.</p>
+        {sso && (
+          <>
+            <a className="btn primary wide sso" href="/bff/oidc/login">
+              Sign in with single sign-on
+            </a>
+            <div className="divider"><span>or with a local account</span></div>
+          </>
+        )}
         <label className="field">
           <span>Username</span>
           <input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" required />
@@ -41,11 +57,21 @@ export function Login({ onSignedIn }: { onSignedIn: (u: User) => void }) {
           <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required autoFocus />
         </label>
         {error && <div className="error-box">{error}</div>}
-        <button className="btn primary wide" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button>
+        <button className={sso ? "btn wide" : "btn primary wide"} disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button>
       </form>
     </div>
   );
 }
+
+const SSO_ERRORS: Record<string, string> = {
+  no_role: "Your organisation account is not in a group that grants access to Aegis. Ask an administrator.",
+  account_exists: "A local account already uses this name. Ask an administrator to resolve it.",
+  disabled: "This account is disabled.",
+  state_mismatch: "The sign-in attempt expired or did not start in this browser. Try again.",
+  bad_state: "The sign-in attempt expired or was already used. Try again.",
+  provider_access_denied: "Sign-in was cancelled at your identity provider.",
+  rate_limited: "Too many sign-in attempts. Wait a minute and try again.",
+};
 
 export function Logo() {
   return (

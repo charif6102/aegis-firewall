@@ -45,9 +45,18 @@ export const api = {
 interface SessionInfo {
   user: User | null;
   csrf?: string;
+  sso?: boolean;
 }
 
 export const auth = {
+  /** Whether single sign-on is configured (shown as a button on the login page). */
+  async ssoAvailable(): Promise<boolean> {
+    try {
+      return Boolean((await request<SessionInfo>("GET", "/bff/session")).sso);
+    } catch {
+      return false;
+    }
+  },
   async current(): Promise<User | null> {
     try {
       const s = await request<SessionInfo>("GET", "/bff/session");

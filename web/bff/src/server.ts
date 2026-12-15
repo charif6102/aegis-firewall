@@ -13,7 +13,20 @@ import { type IncomingMessage, type Server, type ServerResponse, createServer } 
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import type { Config } from "./config.ts";
-import { RateLimiter, type Session, SessionStore, type User, safeEqual } from "./sessions.ts";
+import { MemoryStateStore, OidcClient, OidcError, RedisStateStore, STATE_TTL_MS } from "./oidc.ts";
+import { RedisClient } from "./redis.ts";
+import {
+  MemoryRateLimiter,
+  MemorySessionStore,
+  type RateLimiter,
+  RedisRateLimiter,
+  RedisSessionStore,
+  type Session,
+  type SessionStore,
+  SessionStoreUnavailable,
+  type User,
+  safeEqual,
+} from "./sessions.ts";
 
 const COOKIE = "aegis_sid";
 const MIME: Record<string, string> = {
@@ -66,8 +79,19 @@ function parseCookies(header: string | undefined): Record<string, string> {
   return out;
 }
 
-function clientIp(req: IncomingMessage): string {
-  return req.socket.remoteAddress ?? "unknown";
+/**
+ * The client address for rate limiting. With trustProxyHops = N (N load balancers / ingresses in
+ * front of the BFF), the Nth entry from the right of X-Forwarded-For is the client: entries further
+ * left are client-supplied and never trusted. With 0, the socket address is used.
+ */
+export function clientIp(req: IncomingMessage, trustProxyHops = 0): string {
+  const socketIp = req.socket.remoteAddress ?? "unknown";
+  if (trustProxyHops <= 0) return socketIp;
+  const xff = String(req.headers["x-forwarded-for"] ?? "")
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean);
+  return xff[xff.length - trustProxyHops] ?? socketIp;
 }
 
 async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
@@ -108,15 +132,35 @@ export interface App {
 }
 
 export function createApp(cfg: Config): App {
-  const sessions = new SessionStore(cfg.sessionTtlMs);
-  const loginLimiter = new RateLimiter(10, 60_000);
+  let sessions: SessionStore;
+  let loginLimiter: RateLimiter;
+  const redis = cfg.redisUrl ? new RedisClient(cfg.redisUrl) : undefined;
+  if (redis) {
+    sessions = new RedisSessionStore(redis, cfg.sessionTtlMs, cfg.sessionSecret);
+    loginLimiter = new RedisRateLimiter(redis, 10, 60_000);
+  } else {
+    sessions = new MemorySessionStore(cfg.sessionTtlMs);
+    loginLimiter = new MemoryRateLimiter(10, 60_000);
+  }
+  const oidc = cfg.oidc
+    ? new OidcClient(cfg.oidc, redis ? new RedisStateStore(redis) : new MemoryStateStore())
+    : undefined;
+  const OIDC_COOKIE = "aegis_oidc";
   const staticRoot = resolve(cfg.staticDir);
 
   const cookie = (value: string, maxAgeS: number): string =>
     `${COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeS}${cfg.secureCookies ? "; Secure" : ""}`;
 
-  function sessionOf(req: IncomingMessage): Session | undefined {
-    return sessions.get(parseCookies(req.headers.cookie)[COOKIE]);
+  async function sessionOf(req: IncomingMessage): Promise<Session | undefined> {
+    try {
+      return await sessions.get(parseCookies(req.headers.cookie)[COOKIE]);
+    } catch (e) {
+      if (e instanceof SessionStoreUnavailable) {
+        log("error", "session store unavailable", { error: e.message });
+        throw new HttpError(503, "session_store_unavailable", "sign-in service temporarily unavailable");
+      }
+      throw e;
+    }
   }
 
   function requireCsrf(req: IncomingMessage, s: Session): void {
@@ -127,7 +171,7 @@ export function createApp(cfg: Config): App {
   }
 
   async function login(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (!loginLimiter.allow(clientIp(req))) throw new HttpError(429, "rate_limited", "too many login attempts");
+    if (!(await loginLimiter.allow(clientIp(req, cfg.trustProxyHops)))) throw new HttpError(429, "rate_limited", "too many login attempts");
     const raw = await readBody(req, 10_000);
     let creds: { username?: unknown; password?: unknown };
     try {
@@ -154,11 +198,61 @@ export function createApp(cfg: Config): App {
       const status = r.status === 401 || r.status === 429 ? r.status : 502;
       throw new HttpError(status, body.error?.code ?? "login_failed", body.error?.message ?? "login failed");
     }
-    const s = sessions.create(body.token, body.user, body.expiresAt ? Date.parse(body.expiresAt) : 0);
+    const s = await sessions.create(body.token, body.user, body.expiresAt ? Date.parse(body.expiresAt) : 0);
     log("info", "login", { user: body.user.username, tenant: body.user.tenant });
     sendJson(res, 200, { user: s.user, csrf: s.csrf, expiresAt: new Date(s.expiresAt).toISOString() }, {
       "set-cookie": cookie(s.id, Math.floor((s.expiresAt - Date.now()) / 1000)),
     });
+  }
+
+  // ---- single sign-on (OIDC). The provider redirects back cross-site, so this short-lived cookie
+  // is SameSite=Lax (sent on that top-level redirect) and scoped to the callback path.
+  const oidcCookie = (value: string, maxAgeS: number): string =>
+    `${OIDC_COOKIE}=${value}; Path=/bff/oidc; HttpOnly; SameSite=Lax; Max-Age=${maxAgeS}${cfg.secureCookies ? "; Secure" : ""}`;
+
+  async function ssoStart(res: ServerResponse): Promise<void> {
+    if (!oidc) throw new HttpError(404, "sso_disabled", "single sign-on is not configured");
+    const { url, state } = await oidc.start();
+    res.writeHead(302, { location: url, "cache-control": "no-store", "set-cookie": oidcCookie(state, STATE_TTL_MS / 1000) });
+    res.end();
+  }
+
+  async function ssoCallback(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    const fail = (code: string) => {
+      log("warn", "sso failed", { code });
+      res.writeHead(302, { location: `/#/login?sso=${encodeURIComponent(code)}`, "set-cookie": oidcCookie("", 0) });
+      res.end();
+    };
+    if (!oidc) return fail("sso_disabled");
+    if (!(await loginLimiter.allow(clientIp(req, cfg.trustProxyHops)))) return fail("rate_limited");
+    const state = url.searchParams.get("state") ?? "";
+    const code = url.searchParams.get("code") ?? "";
+    if (url.searchParams.get("error")) return fail("provider_" + url.searchParams.get("error"));
+    const bound = parseCookies(req.headers.cookie)[OIDC_COOKIE] ?? "";
+    if (!state || !code || !bound || !safeEqual(bound, state)) return fail("state_mismatch");
+    let idToken: string;
+    let nonce: string;
+    try {
+      ({ idToken, nonce } = await oidc.finish(code, state));
+    } catch (e) {
+      return fail(e instanceof OidcError ? e.code : "sso_error");
+    }
+    const r = await fetch(`${cfg.controlPlaneUrl}/api/auth/oidc`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ idToken, nonce }),
+      signal: AbortSignal.timeout(15_000),
+    }).catch(() => undefined);
+    const body = (await r?.json().catch(() => ({}))) as { token?: string; expiresAt?: string; user?: User; error?: { code: string } };
+    if (!r?.ok || !body.token || !body.user) return fail(body.error?.code ?? "control_plane_rejected");
+    const s = await sessions.create(body.token, body.user, body.expiresAt ? Date.parse(body.expiresAt) : 0);
+    log("info", "login", { user: body.user.username, tenant: body.user.tenant, via: "sso" });
+    res.writeHead(302, {
+      location: "/",
+      "cache-control": "no-store",
+      "set-cookie": [cookie(s.id, Math.floor((s.expiresAt - Date.now()) / 1000)), oidcCookie("", 0)],
+    });
+    res.end();
   }
 
   async function proxy(req: IncomingMessage, res: ServerResponse, s: Session, url: URL): Promise<void> {
@@ -182,7 +276,7 @@ export function createApp(cfg: Config): App {
       throw new HttpError(502, "control_plane_unavailable", "the control plane is not reachable");
     }
     if (upstream.status === 401) {
-      sessions.delete(s.id); // token expired or revoked: force a new login
+      await sessions.delete(s.id); // token expired or revoked: force a new login
       throw new HttpError(401, "session_expired", "your session has expired; sign in again");
     }
     res.writeHead(upstream.status, {
@@ -225,29 +319,35 @@ export function createApp(cfg: Config): App {
     const p = url.pathname;
     if (p === "/healthz") return sendJson(res, 200, { status: "ok" });
     if (p === "/readyz") {
-      const ok = await fetch(`${cfg.controlPlaneUrl}/actuator/health`, { signal: AbortSignal.timeout(3000) })
-        .then((r) => r.ok)
-        .catch(() => false);
-      return sendJson(res, ok ? 200 : 503, { ready: ok });
+      const [cp, store] = await Promise.all([
+        fetch(`${cfg.controlPlaneUrl}/actuator/health`, { signal: AbortSignal.timeout(3000) })
+          .then((r) => r.ok)
+          .catch(() => false),
+        sessions.ping(),
+      ]);
+      const ok = cp && store;
+      return sendJson(res, ok ? 200 : 503, { ready: ok, controlPlane: cp, sessionStore: store });
     }
     if (p === "/bff/login" && req.method === "POST") return login(req, res);
+    if (p === "/bff/oidc/login" && req.method === "GET") return ssoStart(res);
+    if (p === "/bff/oidc/callback" && req.method === "GET") return ssoCallback(req, res, url);
     if (p === "/bff/session" && req.method === "GET") {
-      const s = sessionOf(req);
+      const s = await sessionOf(req);
       // "not signed in" is a normal answer here, not an error (keeps the browser console clean)
-      if (!s) return sendJson(res, 200, { user: null });
+      if (!s) return sendJson(res, 200, { user: null, sso: Boolean(oidc) });
       return sendJson(res, 200, { user: s.user, csrf: s.csrf, expiresAt: new Date(s.expiresAt).toISOString() });
     }
     if (p === "/bff/logout" && req.method === "POST") {
-      const s = sessionOf(req);
+      const s = await sessionOf(req);
       if (s) {
         requireCsrf(req, s);
-        sessions.delete(s.id);
+        await sessions.delete(s.id);
       }
       return sendJson(res, 200, { ok: true }, { "set-cookie": cookie("", 0) });
     }
     if (p.startsWith("/bff/")) throw new HttpError(404, "not_found", "not found");
     if (p === "/api" || p.startsWith("/api/")) {
-      const s = sessionOf(req);
+      const s = await sessionOf(req);
       if (!s) throw new HttpError(401, "no_session", "not signed in");
       return proxy(req, res, s, url);
     }

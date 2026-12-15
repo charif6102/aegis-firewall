@@ -102,6 +102,17 @@ def _replay(a: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _new_key(a: argparse.Namespace) -> int:
+    import hashlib
+    import secrets
+
+    key = f"sk_{a.tenant}_{secrets.token_urlsafe(24)}"
+    digest = hashlib.sha256(key.encode()).hexdigest()
+    print(f"API key (give to the client once, store nowhere else): {key}")
+    print(f"AEGIS_API_KEYS entry (safe to commit to config):      {a.tenant}:sha256={digest}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="aegis", description="Aegis agent firewall")
     p.add_argument("--version", action="version", version=__version__)
@@ -111,6 +122,10 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--host", default="0.0.0.0")  # noqa: S104 (container default)
     sp.add_argument("--port", type=int, default=8080)
     sp.set_defaults(fn=_serve)
+
+    sk = sub.add_parser("new-key", help="generate an API key and its hashed config entry")
+    sk.add_argument("tenant")
+    sk.set_defaults(fn=_new_key)
 
     sb = sub.add_parser("bench", help="run the security benchmark")
     sb.add_argument("--out", default="results")
