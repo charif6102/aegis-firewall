@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from aegis.core.plan import Plan
+from aegis.core.plan import Plan, ToolStep
 from aegis.observability.metrics import Metrics
 from aegis.policy.engine import PolicyEngine
 from aegis.providers.base import Provider
@@ -15,6 +15,7 @@ from aegis.runtime.state import RunState, RunStatus, new_id
 from aegis.runtime.worker import LeaseLost, lease_keeper, owner_id
 from aegis.shield import Shield
 from aegis.store.base import Store
+from aegis.tools.integrity import ToolIntegrity
 from aegis.tools.registry import ToolRegistry
 
 
@@ -32,15 +33,18 @@ class Aegis:
         breakers: BreakerRegistry | None = None,
         lease_s: float = 30.0,
         shield: Shield | None = None,
+        integrity: ToolIntegrity | None = None,
+        redact_events: str = "secrets",
     ) -> None:
         self.shield = shield
+        self.integrity = integrity
         self.owner = owner_id()  # this process, as a lease holder
         self.lease_s = lease_s
         self.registry = registry
         self.policy = policy
         self.store = store
         self.metrics = metrics or Metrics()
-        self.planner = Planner(planner_provider, registry)
+        self.planner = Planner(planner_provider, registry, visible=integrity.visible if integrity else None)
         self.executor = ToolExecutor(store, self.metrics, breakers or BreakerRegistry(), retry)
         self.interpreter = Interpreter(
             registry,
@@ -51,6 +55,8 @@ class Aegis:
             self.metrics,
             lists_provider,
             shield,
+            integrity,
+            redact=redact_events,
         )
 
     async def run(
@@ -113,6 +119,7 @@ class Aegis:
         if supplied:
             assert state.plan is not None
             await self.interpreter.emit(state, "plan", plan=state.plan.model_dump(mode="json"), raw=[], supplied=True)
+            await self._note_toxic_flow(state, state.plan)
             return await self.interpreter.start(state)
         try:
             plan, raw = await self.planner.plan(state.request)
@@ -129,8 +136,21 @@ class Aegis:
             provider=getattr(self.planner.provider, "last_used", None) or self.planner.provider.name,
         )
         await self.interpreter.emit(state, "plan", plan=plan.model_dump(mode="json"), raw=raw)
+        await self._note_toxic_flow(state, plan)
         state.plan = plan
         return await self.interpreter.start(state)
+
+    async def _note_toxic_flow(self, state: RunState, plan: Plan) -> None:
+        """The plan combines untrusted input, private data and a way out: say so in the run's log, so a
+        reviewer sees why the following steps are watched closely (the policy still decides)."""
+        from aegis.analysis.flows import plan_flows
+
+        tools = {t.name: t for t in self.registry.all()}
+        names = [s.tool for s in plan.steps if isinstance(s, ToolStep)]
+        found = plan_flows(names, tools)
+        if found:
+            await self.interpreter.emit(state, "toxic_flow", **found)
+            self.metrics.toxic_flow_plans.inc()
 
     async def resume(self, run_id: str) -> RunState:
         if not await self.store.acquire_lease(run_id, self.owner, self.lease_s):

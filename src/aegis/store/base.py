@@ -2,10 +2,65 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable
 from typing import Any, Protocol
 
 from aegis.runtime.state import Approval, ApprovalStatus, RunState
+
+GENESIS = "0" * 64
+
+
+def canonical(event: dict[str, Any]) -> str:
+    return json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+def chain_event(prev: str | None, event: dict[str, Any]) -> dict[str, Any]:
+    """Link an event to the previous one of its run: ``hash = sha256(canonical(event with prev))``.
+    The event is first normalised through JSON, exactly as the store will keep it, so the hash can be
+    recomputed from what is read back."""
+    ev: dict[str, Any] = json.loads(json.dumps(event, default=str))
+    ev.pop("hash", None)
+    ev["prev"] = prev or GENESIS
+    ev["hash"] = hashlib.sha256(canonical(ev).encode()).hexdigest()
+    return ev
+
+
+def verify_chain(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Check a run's event log: every event's hash matches its content and links to the one before.
+    An edited event breaks its own hash; a deleted or reordered one breaks the next link."""
+    prev: str | None = None
+    legacy = 0
+    for i, ev in enumerate(events):
+        h = ev.get("hash")
+        if h is None:
+            if prev is None:  # written before the chain existed
+                legacy += 1
+                continue
+            return {
+                "ok": False,
+                "events": len(events),
+                "broken_at": i,
+                "reason": "event without a hash after the chain started",
+            }
+        body = {k: v for k, v in ev.items() if k != "hash"}
+        if hashlib.sha256(canonical(body).encode()).hexdigest() != h:
+            return {
+                "ok": False,
+                "events": len(events),
+                "broken_at": i,
+                "reason": "event content does not match its hash",
+            }
+        if ev.get("prev") != (prev or GENESIS):
+            return {
+                "ok": False,
+                "events": len(events),
+                "broken_at": i,
+                "reason": "link to the previous event is broken",
+            }
+        prev = h
+    return {"ok": True, "events": len(events), "legacy_unchained": legacy, "head": prev}
 
 
 class Store(Protocol):
@@ -19,7 +74,10 @@ class Store(Protocol):
     async def list_runs(self, tenant: str | None = None, limit: int = 50) -> list[RunState]: ...
 
     # event log (trace + replay source)
-    async def append_event(self, run_id: str, event: dict[str, Any]) -> None: ...
+    async def append_event(self, run_id: str, event: dict[str, Any]) -> None:
+        """Append to the run's log, hash-chained to the run's previous event (see ``chain_event``)."""
+        ...
+
     async def get_events(self, run_id: str) -> list[dict[str, Any]]: ...
 
     # approvals
@@ -28,6 +86,11 @@ class Store(Protocol):
     async def list_approvals(
         self, status: ApprovalStatus | None = None, limit: int = 100, tenant: str | None = None
     ) -> list[Approval]: ...
+
+    # settings: small durable key/value records (tool pins); never purged by retention
+    async def get_setting(self, key: str) -> Any | None: ...
+    async def put_setting(self, key: str, value: Any) -> None: ...
+    async def list_settings(self, prefix: str) -> dict[str, Any]: ...
 
     # idempotency: results of side-effecting calls, keyed by run+step
     async def get_idempotent(self, key: str) -> Any | None: ...

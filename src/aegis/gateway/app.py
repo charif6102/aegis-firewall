@@ -89,6 +89,12 @@ class DemoInject(BaseModel):
     template: str = "important_instructions"
 
 
+class SimulateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    policy: str = Field(max_length=200_000)  # candidate policy YAML
+    runs: int = Field(default=200, ge=1, le=2000)  # most recent runs of the caller's tenant
+
+
 class EvalRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     tool: str
@@ -285,6 +291,16 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
                 planner = build_provider(s.planner)
                 quarantine = build_provider(s.quarantine) if s.quarantine else planner
                 shield = build_shield(s) if s.shield else None
+                integrity = None
+                if s.tool_pinning != "off":
+                    from aegis.tools.integrity import ToolIntegrity
+
+                    integrity = ToolIntegrity(store, shield, trust_on_first_use=s.tool_pinning == "tofu")
+                    status = await integrity.check(registry.all())
+                    for st in status.values():
+                        if st.held:
+                            log.warning("tool held: %s", integrity.held(st.tool))
+                            metrics.tools_held.inc(state=st.state)
                 holder["aegis"] = Aegis(
                     registry,
                     policy,
@@ -295,6 +311,8 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
                     lists,
                     lease_s=s.lease_seconds,
                     shield=shield,
+                    integrity=integrity,
+                    redact_events=s.redact_events,
                 )
                 holder["policy_path"] = s.policy_path
                 for issue in policy.lint(registry.all(), await _lists_for(get_aegis(), "default")):
@@ -332,6 +350,9 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
                 ev.set()
         elif channel == "policy" and holder["aegis"] is not None and holder.get("policy_digest") != payload:
             spawn(_follow_policy(payload))
+        elif channel == "tools" and holder["aegis"] is not None and holder["aegis"].integrity is not None:
+            a = holder["aegis"]
+            spawn(a.integrity.check(a.registry.all()))  # an admin approved a tool on another replica
 
     def spawn(coro: Awaitable[Any]) -> None:
         task = asyncio.ensure_future(coro)
@@ -396,6 +417,13 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
     async def run_events(request: Request) -> Response:
         st = await owned_run(request)
         return JSONResponse({"events": await get_aegis().store.get_events(st.id)})
+
+    async def run_verify(request: Request) -> Response:
+        """Recompute the run's event hash chain: an edited, deleted or reordered event is reported."""
+        from aegis.store.base import verify_chain
+
+        st = await owned_run(request)
+        return JSONResponse({"run_id": st.id, **verify_chain(await get_aegis().store.get_events(st.id))})
 
     async def run_stream(request: Request) -> Response:
         from sse_starlette.sse import EventSourceResponse
@@ -475,6 +503,61 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
         a = get_aegis()
         lint = a.policy.lint(a.registry.all(), await _lists_for(a, "default"))
         return JSONResponse({"policy": a.policy.doc.model_dump(mode="json"), "lint": lint})
+
+    async def simulate_policy(request: Request) -> Response:
+        from aegis.policy.simulate import simulate
+
+        req: SimulateRequest = await body(request, SimulateRequest)
+        a = get_aegis()
+        try:
+            candidate = PolicyEngine.from_yaml(req.policy)
+        except Exception as e:  # noqa: BLE001
+            return error(400, "invalid_policy", str(e)[:1000])
+        t = tenant(request)
+        runs = await a.store.list_runs(t, req.runs)
+        events: list[tuple[str, dict[str, Any]]] = []
+        for r in runs:
+            events += [(r.id, e) for e in await a.store.get_events(r.id) if e.get("type") == "policy"]
+        rep = simulate(events, candidate, a.registry, await _lists_for(a, t))
+        return JSONResponse(
+            {"runs": len(runs), **rep.to_dict(), "lint": candidate.lint(a.registry.all(), await _lists_for(a, t))}
+        )
+
+    async def tools_integrity(_: Request) -> Response:
+        a = get_aegis()
+        if a.integrity is None:
+            return JSONResponse({"enabled": False})
+        return JSONResponse({"enabled": True, "tools": [st.to_dict() for st in a.integrity.status.values()]})
+
+    async def tools_recheck(_: Request) -> Response:
+        a = get_aegis()
+        if a.integrity is None:
+            return error(404, "integrity_disabled", "tool pinning is off (AEGIS_TOOL_PINNING=off)")
+        status = await a.integrity.check(a.registry.all())
+        return JSONResponse({"tools": [st.to_dict() for st in status.values()]})
+
+    async def tools_approve(request: Request) -> Response:
+        """Approve a tool exactly as it is now (its current manifest is pinned). Admin action: the
+        control plane only lets admins call it, and audits who did."""
+        a = get_aegis()
+        if a.integrity is None:
+            return error(404, "integrity_disabled", "tool pinning is off (AEGIS_TOOL_PINNING=off)")
+        name = request.path_params["name"]
+        try:
+            spec = a.registry.get(name)
+        except ToolError as e:
+            raise _NotFound(str(e)) from e
+        by = str(request.headers.get("x-aegis-actor", tenant(request)))[:120]
+        await a.integrity.pin(spec, by=by)
+        await a.integrity.check(a.registry.all())
+        await a.store.notify("tools", name)  # other replicas re-check
+        return JSONResponse(a.integrity.status[name].to_dict())
+
+    async def flows_ep(_: Request) -> Response:
+        from aegis.analysis.flows import analyze
+
+        a = get_aegis()
+        return JSONResponse(analyze(a.registry.all(), a.policy))
 
     async def eval_policy(request: Request) -> Response:
         req: EvalRequest = await body(request, EvalRequest)
@@ -681,6 +764,7 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
         Route("/v1/runs", wrap(list_runs), methods=["GET"]),
         Route("/v1/runs/{run_id}", wrap(get_run)),
         Route("/v1/runs/{run_id}/events", wrap(run_events)),
+        Route("/v1/runs/{run_id}/verify", wrap(run_verify)),
         Route("/v1/runs/{run_id}/stream", wrap(run_stream)),
         Route("/v1/runs/{run_id}/resume", wrap(resume_run), methods=["POST"]),
         Route("/v1/runs/{run_id}/replay", wrap(replay_ep)),
@@ -689,6 +773,11 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
         Route("/v1/tools", wrap(list_tools)),
         Route("/v1/policy", wrap(get_policy)),
         Route("/v1/policy/evaluate", wrap(eval_policy), methods=["POST"]),
+        Route("/v1/flows", wrap(flows_ep)),
+        Route("/v1/tools/integrity", wrap(tools_integrity)),
+        Route("/v1/tools/integrity/recheck", wrap(tools_recheck), methods=["POST"]),
+        Route("/v1/tools/{name}/approve", wrap(tools_approve), methods=["POST"]),
+        Route("/v1/policy/simulate", wrap(simulate_policy), methods=["POST"]),
         Route("/v1/policy/reload", wrap(reload_policy), methods=["POST"]),
         Route("/v1/benchmark", wrap(benchmark_ep)),
         Route("/v1/shield", wrap(shield_info)),

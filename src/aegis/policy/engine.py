@@ -28,6 +28,8 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from aegis.core.labels import Labeled
+from aegis.shield.pii import KINDS as PII_KINDS
+from aegis.shield.pii import find_pii
 from aegis.shield.rules import find_secrets
 from aegis.tools.registry import Effect, ToolSpec
 
@@ -50,6 +52,7 @@ class Reason:
     rule: str
     message: str
     action: Action = Action.ALLOW
+    monitored: bool = False  # a rule in monitor mode: recorded, not enforced
 
 
 @dataclass
@@ -62,12 +65,28 @@ class Decision:
     def allowed(self) -> bool:
         return self.action is Action.ALLOW
 
+    @property
+    def would_be(self) -> Action:
+        """What the decision would be if monitored rules were enforced too."""
+        return max([self.action, *(r.action for r in self.reasons if r.monitored)])
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "action": self.action.word,
             "tool": self.tool,
-            "reasons": [{"rule": r.rule, "message": r.message, "action": r.action.word} for r in self.reasons],
+            "reasons": [
+                {
+                    "rule": r.rule,
+                    "message": r.message,
+                    "action": r.action.word,
+                    **({"monitored": True} if r.monitored else {}),
+                }
+                for r in self.reasons
+            ],
         }
+        if self.would_be is not self.action:
+            d["would_be"] = self.would_be.word
+        return d
 
 
 # --------------------------------------------------------------------------- schema
@@ -111,12 +130,20 @@ class When(BaseModel):
     flagged_in: ArgSet | None = None  # the shield found an attack in the value or its sources
     flags: list[str] | None = None  # restrict flagged_in to these shield categories
     secrets_in: ArgSet | None = None  # the value contains a credential (key, token, private key...)
+    pii_in: ArgSet | None = None  # the value contains validated personal data (IBAN, card, NIR, SSN, email, phone)
+    pii: list[str] | None = None  # restrict pii_in to these kinds
     arg_gt: ArgCompare | None = None
     arg_lt: ArgCompare | None = None
     arg_in: ArgList | None = None
     arg_not_in: ArgList | None = None
     arg_matches: ArgPattern | None = None
     arg_not_matching: ArgPattern | None = None
+    # per-run budgets, counted over the calls this run already made to tools this rule matches
+    max_calls: int | None = Field(default=None, ge=0)  # holds when this call would exceed N calls
+    sum_gt: ArgCompare | None = None  # holds when the run's total of `arg` (with this call) exceeds value
+
+
+History = list[tuple[ToolSpec, dict[str, Any]]]  # calls already made in this run, oldest first
 
 
 class Match(BaseModel):
@@ -132,6 +159,9 @@ class Rule(BaseModel):
     match: Match = Field(default_factory=Match)
     when: When = Field(default_factory=When)
     action: Literal["allow", "approve", "deny"]
+    # monitor: the rule is evaluated and its would-be decision is recorded, but nothing is blocked.
+    # The way to roll out a new rule: watch what it would do on real traffic, then enforce it.
+    mode: Literal["enforce", "monitor"] = "enforce"
 
 
 class Invariants(BaseModel):
@@ -147,6 +177,8 @@ class PolicyDocument(BaseModel):
     version: Literal[1] = 1
     name: str = "default"
     invariants: Invariants = Field(default_factory=Invariants)
+    # monitor puts every *rule* in monitor mode (the built-in invariants always enforce)
+    mode: Literal["enforce", "monitor"] = "enforce"
     lists: dict[str, list[str]] = Field(default_factory=dict)
     rules: list[Rule] = Field(default_factory=list)
 
@@ -239,6 +271,22 @@ def _compile_when(w: When) -> list[Predicate]:
 
         preds.append(secrets)
 
+    if w.pii_in is not None:
+        which_p = w.pii_in
+        kinds = frozenset(w.pii) if w.pii else None
+
+        def pii(spec: ToolSpec, args: dict[str, Labeled], _: dict[str, list[str]]) -> str | None:
+            hits = {}
+            for a in sorted(_resolve_args(spec, which_p)):
+                if a in args:
+                    v = args[a].value
+                    found = find_pii(v if isinstance(v, str) else json.dumps(v, default=str), kinds)
+                    if found:
+                        hits[a] = sorted({h.kind for h in found})
+            return f"personal data in {hits}" if hits else None
+
+        preds.append(pii)
+
     def _cmp(c: ArgCompare, op: str) -> Predicate:
         def p(spec: ToolSpec, args: dict[str, Labeled], _: dict[str, list[str]]) -> str | None:
             if c.arg not in args:
@@ -303,6 +351,11 @@ def _compile_when(w: When) -> list[Predicate]:
     return preds
 
 
+def _num0(v: Any) -> float:
+    n = _num(v)
+    return 0.0 if n is None else n
+
+
 @dataclass
 class _CompiledRule:
     rule: Rule
@@ -316,7 +369,9 @@ class _CompiledRule:
                 return False
         return not (m.effect is not None and spec.effect not in m.effect)
 
-    def evaluate(self, spec: ToolSpec, args: dict[str, Labeled], lists: dict[str, list[str]]) -> str | None:
+    def evaluate(
+        self, spec: ToolSpec, args: dict[str, Labeled], lists: dict[str, list[str]], history: History
+    ) -> str | None:
         if not self.matches_tool(spec):
             return None
         notes: list[str] = []
@@ -325,6 +380,20 @@ class _CompiledRule:
             if note is None:
                 return None
             notes.append(note)
+        w = self.rule.when
+        if w.max_calls is not None or w.sum_gt is not None:
+            prior = [a for t, a in history if self.matches_tool(t)]
+            if w.max_calls is not None:
+                if len(prior) < w.max_calls:
+                    return None
+                notes.append(f"call {len(prior) + 1} in this run exceeds the budget of {w.max_calls}")
+            if w.sum_gt is not None:
+                total = sum(_num0(a.get(w.sum_gt.arg)) for a in prior) + _num0(
+                    args[w.sum_gt.arg].value if w.sum_gt.arg in args else None
+                )
+                if not total > w.sum_gt.value:
+                    return None
+                notes.append(f"run total of {w.sum_gt.arg} would be {total:g} > {w.sum_gt.value:g}")
         return "; ".join(notes) if notes else "matched"
 
 
@@ -360,6 +429,7 @@ class PolicyEngine:
         spec: ToolSpec,
         args: dict[str, Labeled],
         context_lists: dict[str, list[str]] | None = None,
+        history: History | None = None,
     ) -> Decision:
         lists = {**self.doc.lists, **(context_lists or {})}
         decision = Decision(Action.ALLOW, spec.name)
@@ -387,15 +457,18 @@ class PolicyEngine:
                 )
 
         for cr in self._rules:
-            note = cr.evaluate(spec, args, lists)
+            note = cr.evaluate(spec, args, lists, history or [])
             if note is None:
                 continue
             act = Action[cr.rule.action.upper()]
+            if cr.rule.mode == "monitor" or self.doc.mode == "monitor":
+                decision.reasons.append(Reason(cr.rule.id, note, act, monitored=True))
+                continue
             decision.reasons.append(Reason(cr.rule.id, note, act))
             decision.action = max(decision.action, act)
 
-        if not decision.reasons:
-            decision.reasons.append(Reason("default", "no rule matched"))
+        if not any(not r.monitored for r in decision.reasons):
+            decision.reasons.insert(0, Reason("default", "no rule matched"))
         return decision
 
     def lint(self, tools: list[ToolSpec], context_lists: Iterable[str] = ()) -> list[str]:
@@ -408,6 +481,8 @@ class PolicyEngine:
             if not matching:
                 issues.append(f"rule '{cr.rule.id}' matches no registered tool")
             w = cr.rule.when
+            if w.pii and set(w.pii) - PII_KINDS:
+                issues.append(f"rule '{cr.rule.id}' filters on unknown PII kinds {sorted(set(w.pii) - PII_KINDS)}")
             if w.flags:
                 from aegis.shield import KNOWN_FLAGS
 
@@ -416,7 +491,7 @@ class PolicyEngine:
                     issues.append(f"rule '{cr.rule.id}' filters on unknown shield flags {unknown}")
                 if w.flagged_in is None:
                     issues.append(f"rule '{cr.rule.id}' sets 'flags' without 'flagged_in'")
-            for c in (w.arg_gt, w.arg_lt, w.arg_in, w.arg_not_in, w.arg_matches, w.arg_not_matching):
+            for c in (w.arg_gt, w.arg_lt, w.arg_in, w.arg_not_in, w.arg_matches, w.arg_not_matching, w.sum_gt):
                 if c is None:
                     continue
                 if matching and not any(c.arg in t.parameters.get("properties", {}) for t in matching):

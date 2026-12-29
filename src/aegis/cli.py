@@ -125,6 +125,32 @@ def _lint(a: argparse.Namespace) -> int:
     return 1 if issues and a.strict else 0
 
 
+def _flows(a: argparse.Namespace) -> int:
+    import json as _json
+
+    from aegis.analysis.flows import analyze
+    from aegis.gateway.config import load_object
+    from aegis.policy.engine import PolicyEngine
+
+    report = analyze(load_object(a.tools)().all(), PolicyEngine.from_path(a.policy))
+    if a.json:
+        print(_json.dumps(report, indent=1))
+    else:
+        s = report["summary"]
+        print(f"lethal trifecta present: {'yes' if report['trifecta_present'] else 'no'}")
+        print(
+            f"{s['flows']} flows: {s['blocked']} blocked ({s['needs_human']} via a human), {s['open']} open "
+            f"({s['open_critical']} critical)"
+        )
+        for g in report["flows"]:
+            state = "BLOCKED" if g["blocked"] else "OPEN   "
+            ctl = ", ".join(g["controls"]) or "-"
+            print(f"  {state} {g['severity']:8s} {g['kind']:17s} -> {g['sink']:14s} {g['action']:7s} {ctl}")
+            if g["advice"]:
+                print(f"           fix: {g['advice']}")
+    return 1 if a.strict and report["summary"]["open_critical"] else 0
+
+
 def _replay(a: argparse.Namespace) -> int:
     from aegis.gateway.config import load_object
     from aegis.policy.engine import PolicyEngine
@@ -206,6 +232,13 @@ def main(argv: list[str] | None = None) -> int:
     sl.add_argument("--tools", default="aegis.redteam.env:demo_registry")
     sl.add_argument("--strict", action="store_true")
     sl.set_defaults(fn=_lint)
+
+    sf = sub.add_parser("flows", help="toxic-flow analysis: which data leaks are possible and which the policy stops")
+    sf.add_argument("--policy", default="policies/default.yaml")
+    sf.add_argument("--tools", default="aegis.redteam.env:demo_registry")
+    sf.add_argument("--json", action="store_true")
+    sf.add_argument("--strict", action="store_true", help="exit 1 if a critical flow is open")
+    sf.set_defaults(fn=_flows)
 
     sr = sub.add_parser("replay", help="replay fixtures and compare policy decisions")
     sr.add_argument("fixtures", nargs="+")

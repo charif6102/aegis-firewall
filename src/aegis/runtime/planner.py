@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 
 from pydantic import ValidationError
 
@@ -38,13 +39,23 @@ class PlanningError(Exception):
 
 
 class Planner:
-    def __init__(self, provider: Provider, registry: ToolRegistry, max_repairs: int = 1) -> None:
+    def __init__(
+        self,
+        provider: Provider,
+        registry: ToolRegistry,
+        max_repairs: int = 1,
+        visible: Callable[[str], bool] | None = None,
+    ) -> None:
+        # held tools (poisoned or changed since approval) are left out of the planner's prompt: their
+        # descriptions are the attack
+        self.visible = visible or (lambda _name: True)
         self.provider = provider
         self.registry = registry
         self.max_repairs = max_repairs
 
     def system_prompt(self) -> str:
-        return PLANNER_SYSTEM + json.dumps([t.describe() for t in self.registry.all()], indent=1)
+        tools = [t.describe() for t in self.registry.all() if self.visible(t.name)]
+        return PLANNER_SYSTEM + json.dumps(tools, indent=1)
 
     def check(self, plan: Plan) -> None:
         for step in plan.steps:

@@ -13,19 +13,52 @@ from aegis.core.labels import USER, Label, Labeled, Sensitivity
 from aegis.core.plan import Arg, ExtractStep, FormatStep, Literal_, Ref, ToolStep, render_template
 from aegis.observability.metrics import Metrics
 from aegis.observability.tracing import genai_attrs, span
-from aegis.policy.engine import Action, PolicyEngine
+from aegis.policy.engine import Action, PolicyEngine, Reason
 from aegis.runtime.executor import InDoubtError, ToolExecutor, idempotency_key
 from aegis.runtime.quarantine import ExtractionError, QuarantinedReader
 from aegis.runtime.state import Approval, ApprovalStatus, RunState, RunStatus, new_id
 from aegis.shield import Shield, Verdict, text_of
 from aegis.store.base import Store
-from aegis.tools.registry import ToolError, ToolRegistry
+from aegis.tools.integrity import ToolIntegrity
+from aegis.tools.registry import ToolError, ToolRegistry, ToolSpec
 
 log = logging.getLogger("aegis.interpreter")
 
 ListsProvider = Callable[[str], Awaitable[dict[str, list[str]]] | dict[str, list[str]]]
 
 MAX_EVENT_BYTES = 200_000
+
+
+def _needs_redaction(raw: str, mode: str) -> bool:
+    from aegis.shield.pii import find_pii
+    from aegis.shield.rules import find_secrets
+
+    return bool(find_secrets(raw)) or (mode == "secrets+pii" and bool(find_pii(raw)))
+
+
+def _redact(v: Any, mode: str) -> tuple[Any, int]:
+    from aegis.shield.pii import redact_pii
+    from aegis.shield.rules import redact_secrets
+
+    if isinstance(v, str):
+        out, n = redact_secrets(v)
+        if mode == "secrets+pii":
+            out, m = redact_pii(out)
+            n += m
+        return out, n
+    if isinstance(v, dict):
+        total = 0
+        d = {}
+        for k, x in v.items():
+            d[k], c = _redact(x, mode)
+            total += c
+        return d, total
+    if isinstance(v, list):
+        items = [_redact(x, mode) for x in v]
+        return [x for x, _ in items], sum(c for _, c in items)
+    return v, 0
+
+
 FREE_TEXT_CHARS = 160  # extracted strings longer than this are free text, which keeps its flags
 
 
@@ -58,9 +91,13 @@ class Interpreter:
         metrics: Metrics | None = None,
         lists_provider: ListsProvider | None = None,
         shield: Shield | None = None,
+        integrity: ToolIntegrity | None = None,
         clear_clean_extractions: bool = False,
+        redact: str = "secrets",
     ) -> None:
+        self.redact = redact  # off | secrets | secrets+pii: what is masked in the stored event log
         self.shield = shield
+        self.integrity = integrity
         # off by default: a compromised reader can return an attacker's short value (an address, an
         # IBAN) that looks clean, so clearing flags re-opens the path the flags exist to close
         self.clear_clean_extractions = clear_clean_extractions
@@ -119,6 +156,13 @@ class Interpreter:
     async def emit(self, state: RunState, type_: str, step: str | None = None, **data: Any) -> None:
         ev = {"ts": time.time(), "type": type_, "step": step, **data}
         raw = json.dumps(ev, default=str)
+        if self.redact != "off" and _needs_redaction(raw, self.redact):
+            # the event log is read by operators and kept for months: credentials (and, if asked,
+            # personal data) a tool returned must not live on in it
+            ev, n = _redact(ev, self.redact)
+            ev["redacted"] = n
+            self.metrics.redactions.inc(n)
+            raw = json.dumps(ev, default=str)
         if len(raw) > MAX_EVENT_BYTES:
             ev = {"ts": ev["ts"], "type": type_, "step": step, "truncated": True, "size": len(raw)}
         await self.store.append_event(state.id, ev)
@@ -191,11 +235,18 @@ class Interpreter:
         spec.validate_args(raw)
 
         t0 = time.perf_counter()
-        decision = self.policy.evaluate(spec, args, await self._lists(state.tenant))
+        decision = self.policy.evaluate(spec, args, await self._lists(state.tenant), self._history(state))
+        held = self.integrity.held(spec.name) if self.integrity is not None else None
+        if held:
+            decision.action = Action.DENY
+            decision.reasons.insert(0, Reason("invariant:tool-integrity", held, Action.DENY))
         dt = time.perf_counter() - t0
         self.metrics.policy_latency.observe(dt)
         for r in decision.reasons:
-            self.metrics.policy_decisions.inc(tool=spec.name, action=r.action.word, rule=r.rule)
+            if r.monitored:
+                self.metrics.policy_monitored.inc(tool=spec.name, action=r.action.word, rule=r.rule)
+            else:
+                self.metrics.policy_decisions.inc(tool=spec.name, action=r.action.word, rule=r.rule)
         await self.emit(
             state,
             "policy",
@@ -209,13 +260,14 @@ class Interpreter:
         if decision.action is Action.DENY:
             state.status = RunStatus.DENIED
             state.error = f"policy denied {spec.name} at step {step.id}: " + "; ".join(
-                f"[{r.rule}] {r.message}" for r in decision.reasons
+                f"[{r.rule}] {r.message}" for r in decision.reasons if not r.monitored
             )
             await self._finish(state)
             return _STOP
 
         if decision.action is Action.APPROVE and step.id not in state.approved_steps:
-            return await self._request_approval(state, step.id, spec.name, args, decision.to_dict()["reasons"])
+            enforced = [r for r in decision.to_dict()["reasons"] if not r.get("monitored")]
+            return await self._request_approval(state, step.id, spec.name, args, enforced)
 
         key = idempotency_key(state.id, step.id, spec.name, raw)
         force = f"{step.id}:in_doubt" in state.approved_steps
@@ -267,6 +319,21 @@ class Interpreter:
             state, "shield", step=step_id, tool="quarantine", cleared=sorted(lab.flags), verdict=verdict.to_dict()
         )
         return Labeled(value.value, Label(lab.sources, lab.sensitivity))
+
+    def _history(self, state: RunState) -> list[tuple[ToolSpec, dict[str, Any]]]:
+        """Tool calls this run already made (every tool step before the current one ran: a denied
+        step ends the run). Budgets in the policy count over these."""
+        if state.plan is None:
+            return []
+        out: list[tuple[ToolSpec, dict[str, Any]]] = []
+        for s in state.plan.steps[: state.next_step]:
+            if isinstance(s, ToolStep) and s.id in state.values:
+                try:
+                    spec = self.registry.get(s.tool)
+                    out.append((spec, {k: self._resolve(state, a).value for k, a in s.args.items()}))
+                except Exception:  # noqa: BLE001,S112 - a step whose inputs can't be resolved isn't counted
+                    continue
+        return out
 
     async def shield_scan(self, text: str, side: str) -> Verdict:
         assert self.shield is not None

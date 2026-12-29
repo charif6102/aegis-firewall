@@ -132,6 +132,14 @@ class Metrics:
             buckets=(0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5),
         )
         self.shield_escalations = Counter("aegis_shield_escalations_total", "Scans that consulted the stage-2 judge")
+        self.policy_monitored = Counter(
+            "aegis_policy_monitored_total", "Decisions rules in monitor mode would have made (not enforced)"
+        )
+        self.tools_held = Counter("aegis_tools_held_total", "Tools held at a check: poisoned, changed or new")
+        self.redactions = Counter("aegis_event_redactions_total", "Secrets / personal data masked in the event log")
+        self.toxic_flow_plans = Counter(
+            "aegis_toxic_flow_plans_total", "Plans that combine untrusted input, private data and an outbound tool"
+        )
         # unlabeled counters exist at 0 from the start, so rate()/increase() and alerts see them
         for c in (
             self.lease_takeovers,
@@ -139,6 +147,7 @@ class Metrics:
             self.rate_limit_degraded,
             self.purged_runs,
             self.shield_escalations,
+            self.toxic_flow_plans,
         ):
             c.inc(0)
 

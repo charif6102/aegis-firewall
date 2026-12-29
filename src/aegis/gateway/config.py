@@ -46,6 +46,9 @@ class Settings:
     shield: bool = True  # constitution-driven classifiers on requests, tool results and outgoing values
     shield_judge: str = ""  # provider spec for the stage-2 judge; empty = stage 1 only
     shield_escalate: str = "thorough"  # balanced | thorough | all: which scans the judge sees (see aegis.shield)
+    # tofu: clean new tools are pinned automatically | strict: new tools wait for an admin | off
+    tool_pinning: str = "tofu"
+    redact_events: str = "secrets"  # off | secrets | secrets+pii: masked in the stored event log
     demo: bool | None = None  # demo endpoints (inject an attack, reset); default: on with the demo tools
 
     @property
@@ -84,6 +87,8 @@ class Settings:
             shield=_bool("AEGIS_SHIELD", True),
             shield_judge=_env("AEGIS_SHIELD_JUDGE"),
             shield_escalate=_env("AEGIS_SHIELD_ESCALATE", "thorough"),
+            tool_pinning=_env("AEGIS_TOOL_PINNING", "tofu"),
+            redact_events=_env("AEGIS_REDACT_EVENTS", "secrets"),
             retention_days=float(_env("AEGIS_RETENTION_DAYS", "30")),
             results_dir=_env("AEGIS_RESULTS_DIR", cls.results_dir),
             demo=(_bool("AEGIS_DEMO", False) if _env("AEGIS_DEMO") else None),
