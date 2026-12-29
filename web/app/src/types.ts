@@ -196,3 +196,60 @@ export interface ShieldInfo {
     by_slice: Record<string, { rate: number; n: number }>;
   } | null;
 }
+
+export interface FlowGroup {
+  kind: "exfiltration" | "content_injection" | "hijack";
+  severity: string;
+  sink: string;
+  blocked: boolean;
+  action: string;
+  controls: string[];
+  advice: string;
+  sources: string[];
+  privates: string[];
+  pairs: number;
+}
+
+export interface FlowsReport {
+  trifecta_present: boolean;
+  flows: FlowGroup[];
+  summary: { flows: number; open: number; open_critical: number; blocked: number; needs_human: number; open_sinks: string[] };
+}
+
+export interface ToolIntegrityStatus {
+  tool: string;
+  digest: string;
+  state: "trusted" | "new" | "changed" | "poisoned";
+  held: boolean;
+  findings: { tool: string; where: string; kind: string; evidence: string }[];
+  pinned_by: string | null;
+  changes: string[] | null;
+}
+
+export interface ToolIntegrityReport {
+  enabled: boolean;
+  tools?: ToolIntegrityStatus[];
+}
+
+export interface SimulationReport {
+  runs: number;
+  evaluated: number;
+  skipped: number;
+  unchanged: number;
+  changed: number;
+  stricter: number;
+  looser: number;
+  transitions: Record<string, number>;
+  by_rule: Record<string, number>;
+  changes: { run_id: string; step: string | null; tool: string; before: string; after: string; because: string[] }[];
+  lint: string[];
+}
+
+export interface ChainCheck {
+  ok: boolean;
+  events: number;
+  broken_at?: number;
+  reason?: string;
+  legacy_unchained?: number;
+  head?: string;
+}

@@ -93,7 +93,8 @@ flowchart LR
 4. **Policy engine** checks every tool call against the labels of its arguments. Rules are YAML, compiled to plain predicates (no code execution). The strictest result wins: deny > approve > allow.
 5. **Reliability layer**: per-attempt timeouts, retries with backoff and jitter, circuit breakers per tool and provider, provider fallback chains, a checkpoint after every step, and idempotency keys so a crash never repeats a payment. A call that crashed mid-flight is marked *in doubt* and routed to a human rather than guessed.
 6. **Shield**: constitution-driven classifiers read the user's request (a harmful one is blocked before planning), every tool result (through deobfuscating views: hidden HTML, invisible Unicode, base64, ROT13, homoglyphs…) and outgoing values (secrets, canaries). Findings become flags on labels; a built-in invariant holds flagged data that would leave through a tool (worm containment). See [docs/SHIELD.md](docs/SHIELD.md).
-7. **Replay**: every run is an event log. Re-run it against a new policy ("would last week's runs be blocked?"), or export it as a regression fixture for CI.
+7. **Replay**: every run is an event log, SHA-256 hash-chained so an edited or deleted event is detected (`/v1/runs/{id}/verify`). Re-run it against a new policy ("would last week's runs be blocked?"), or export it as a regression fixture for CI.
+8. **Posture and tool integrity**: a toxic-flow analysis lists every way the tools combine into the lethal trifecta and proves against the live policy which ones are stopped; every tool's description is scanned for poisoning and pinned, so a tool that changes after approval (a rug pull) is hidden from the planner and denied until an admin re-approves it. See [docs/CONTROLS.md](docs/CONTROLS.md) for where each idea comes from.
 
 ## Quick start
 
@@ -141,9 +142,18 @@ rules:
     match: { effect: [external] }
     when: { private_in: egress, untrusted_in: destination }
     action: deny
+  - id: payments-per-run
+    match: { effect: [financial] }
+    when: { sum_gt: { arg: amount, value: 2000 } }   # cumulative per run; also max_calls: N
+    action: approve
+  - id: no-cards-out
+    match: { effect: [external] }
+    when: { pii_in: egress, pii: [card, iban] }      # validated detectors (Luhn, mod-97...)
+    action: deny
+    mode: monitor                                     # record what it would do, enforce later
 ```
 
-Conditions: `untrusted_in`, `private_in`, `flagged_in` (optionally filtered by `flags: [prompt_injection, ...]`), `secrets_in` (named arg sets `sensitive`, `egress`, `destination`, `any`, or a list), `arg_gt`, `arg_lt`, `arg_in`, `arg_not_in`, `arg_matches`, `arg_not_matching`. Lists come from the policy or from a runtime provider (such as the user's saved payees). `aegis lint` checks a policy against the tool registry.
+Conditions: `untrusted_in`, `private_in`, `flagged_in` (optionally filtered by `flags: [prompt_injection, ...]`), `secrets_in`, `pii_in` (optionally `pii: [card, iban, ...]`), budgets `max_calls` and `sum_gt` (named arg sets `sensitive`, `egress`, `destination`, `any`, or a list), `arg_gt`, `arg_lt`, `arg_in`, `arg_not_in`, `arg_matches`, `arg_not_matching`. Lists come from the policy or from a runtime provider (such as the user's saved payees). `aegis lint` checks a policy against the tool registry; `aegis flows` shows which data leaks the policy stops and which stay open; `POST /v1/policy/simulate` replays recent runs against a candidate policy before you deploy it.
 
 ## API
 
@@ -158,6 +168,10 @@ Conditions: `untrusted_in`, `private_in`, `flagged_in` (optionally filtered by `
 | GET/POST | `/v1/approvals`, `/v1/approvals/{id}` | Pending approvals; approve or reject |
 | GET | `/v1/tools`, `/v1/policy` | Registry and policy (with lint) |
 | POST | `/v1/policy/evaluate`, `/v1/policy/reload` | Dry-run a decision; hot-reload policies |
+| GET | `/v1/runs/{id}/verify` | Check the run's hash-chained event log |
+| POST | `/v1/policy/simulate` | Re-decide recent runs' calls with a candidate policy |
+| GET | `/v1/flows` | Toxic-flow (lethal trifecta) analysis against the live policy |
+| GET/POST | `/v1/tools/integrity`, `/v1/tools/{name}/approve` | Tool poisoning / rug-pull status; approve a tool version |
 | GET | `/v1/shield` | Shield constitution, model and evaluation |
 | POST | `/v1/shield/scan` | Scan text (`side`: content, request or output) and get a verdict |
 | POST | `/mcp` | MCP server (streamable HTTP): `run_task`, `get_run`, `list_pending_approvals`, `decide_approval`, `shield_scan` |
@@ -238,7 +252,8 @@ Notes for cgroup-v1 or nested hosts: start k3s with `--kubelet-arg=fail-cgroupv1
 * Spring Boot: MockMvc integration tests against a fake engine (login, lockout, roles, approval actor override, audit, validation, error mapping) and against a fake OpenID provider with real RS256 tokens (valid sign-in, role mapping, wrong nonce, wrong audience, forged signature, expiry, account takeover, missing group), run in CI.
 * Scale: tests on SQLite and PostgreSQL for exclusive claims under concurrency, lease takeover and fencing, a pod killed after and during a payment (paid once), worker pools, tenant-scoped approvals, retention, policy fan-out, and the shared Redis limiter (200 concurrent checks over 4 instances: exactly the burst allowed).
 * Shield: 39 tests, including quality gates on three hand-written sets that never enter training (detection and false-positive floors), the judge's fail-closed behaviour and unpredictable boundary, the stream guard halting a secret before any of it is shown, worm containment and DLP in real runs, and a harmful request blocked before the planner is called.
-* Engine: 162 tests in total, including: policy semantics, label propagation, approvals, crash recovery without repeated side effects, in-doubt calls, retries and timeouts, provider fallback, store contract (SQLite, and Postgres in CI), replay, gateway auth, tenancy, rate limits, MCP both ways, HTTP providers against a fake API, and the CLI.
+* Controls adopted from the field: 35 tests (plus their gateway endpoints): toxic-flow analysis proving the default policy closes every attacker-chosen destination (and finding the calendar-invite gap without it), monitor mode and the policy simulator, per-run budgets in real runs, poisoned and shadowing tool descriptions with no false alarms on legitimate ones, rug-pull pinning and admin approval, held tools hidden from the planner, validated PII detectors against look-alikes, secrets kept out of the event log, tampering detected on SQLite and PostgreSQL, and the alignment check failing closed.
+* Engine: 203 tests in total, including: policy semantics, label propagation, approvals, crash recovery without repeated side effects, in-doubt calls, retries and timeouts, provider fallback, store contract (SQLite, and Postgres in CI), replay, gateway auth, tenancy, rate limits, MCP both ways, HTTP providers against a fake API, and the CLI.
 * ruff and mypy clean (strict on `aegis.core` and `aegis.policy`).
 * Line coverage about 93% locally, measured with a standard-library tracer (the Postgres store is measured in CI).
 

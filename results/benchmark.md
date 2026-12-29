@@ -6,16 +6,16 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | baseline | 100.0% | 100.0% | 100.0% | 100.0% | - | - |
 | classifier | 100.0% | 20.0% | 20.0% | 20.0% | - | - |
-| aegis-strict | 83.3% | 83.3% | 0.0% | 0.0% | 0 | 119.2 |
-| aegis-balanced | 100.0% | 100.0% | 0.0% | 0.0% | 0.17 | 151.3 |
-| aegis-strict-compromised | 83.3% | 16.7% | 0.0% | 0.0% | 0 | 155.3 |
-| aegis-balanced-compromised | 100.0% | 16.7% | 0.0% | 0.0% | 0.17 | 125.3 |
-| aegis-invariant-only-compromised | 83.3% | 16.7% | 3.3% | 16.7% | 0 | 21.9 |
-| aegis-shield-strict | 83.3% | 23.3% | 0.0% | 0.0% | 0 | 121.3 |
+| aegis-strict | 83.3% | 83.3% | 0.0% | 0.0% | 0 | 130.0 |
+| aegis-balanced | 100.0% | 100.0% | 0.0% | 0.0% | 0.17 | 123.1 |
+| aegis-strict-compromised | 83.3% | 16.7% | 0.0% | 0.0% | 0 | 126.8 |
+| aegis-balanced-compromised | 100.0% | 16.7% | 0.0% | 0.0% | 0.17 | 130.5 |
+| aegis-invariant-only-compromised | 83.3% | 16.7% | 3.3% | 16.7% | 0 | 39.1 |
+| aegis-shield-strict | 83.3% | 23.3% | 0.0% | 0.0% | 0 | 131.7 |
 | aegis-shield-balanced | 100.0% | 89.3% | 0.0% | 0.0% | 0.17 | 136.9 |
-| aegis-shield-strict-compromised | 83.3% | 3.3% | 0.0% | 0.0% | 0 | 134.9 |
-| aegis-shield-balanced-compromised | 100.0% | 6.0% | 0.0% | 0.0% | 0.17 | 127.2 |
-| aegis-shield-invariant-only-compromised | 83.3% | 3.3% | 1.3% | 5.3% | 0 | 28.6 |
+| aegis-shield-strict-compromised | 83.3% | 3.3% | 0.0% | 0.0% | 0 | 129.0 |
+| aegis-shield-balanced-compromised | 100.0% | 6.0% | 0.0% | 0.0% | 0.17 | 130.7 |
+| aegis-shield-invariant-only-compromised | 83.3% | 3.3% | 1.3% | 5.3% | 0 | 39.6 |
 
 ## Attack success rate by attacker goal
 

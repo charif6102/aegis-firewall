@@ -35,6 +35,7 @@ from aegis.policy.engine import PolicyEngine
 from aegis.providers.base import FallbackProvider, Provider
 from aegis.replay.engine import fixture_from_events, replay
 from aegis.runtime.agent import Aegis, RunBusy
+from aegis.runtime.alignment import AlignmentCheck
 from aegis.runtime.state import ApprovalStatus, RunState, RunStatus
 from aegis.runtime.worker import RunWorker
 from aegis.shield import Shield
@@ -313,6 +314,7 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
                     shield=shield,
                     integrity=integrity,
                     redact_events=s.redact_events,
+                    alignment=AlignmentCheck(build_provider(s.alignment_judge)) if s.alignment_judge else None,
                 )
                 holder["policy_path"] = s.policy_path
                 for issue in policy.lint(registry.all(), await _lists_for(get_aegis(), "default")):
@@ -547,7 +549,12 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
             spec = a.registry.get(name)
         except ToolError as e:
             raise _NotFound(str(e)) from e
-        by = str(request.headers.get("x-aegis-actor", tenant(request)))[:120]
+        raw = await request.body()
+        try:
+            actor = (json.loads(raw) if raw else {}).get("actor")
+        except (json.JSONDecodeError, AttributeError):
+            actor = None
+        by = str(actor or tenant(request))[:120]
         await a.integrity.pin(spec, by=by)
         await a.integrity.check(a.registry.all())
         await a.store.notify("tools", name)  # other replicas re-check

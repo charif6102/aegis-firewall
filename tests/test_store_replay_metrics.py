@@ -107,10 +107,11 @@ def test_replay_with_extraction_and_approvals():
         fx = fixture_from_events(await store.get_events(st.id), {"trusted_payees": ws.trusted_payees})
         loose = PolicyEngine.from_yaml("version: 1\ninvariants: {untrusted_sensitive: approve}\n")
         res = await replay(fx, ws.registry(), loose)
-        # the new policy would have asked a human instead of denying ...
-        assert res.decisions[-1]["action"] == "approve"
-        # ... and the payment was never recorded, so the replay reports that it diverged
-        assert res.status == "failed" and "replay diverged" in res.error
+        # the new policy would have asked a human instead of denying: replay stops at that human step
+        # (the payment was never recorded, so there is nothing beyond it to replay)
+        assert res.decisions[-1]["action"] == "approve" and not res.matches
+        assert res.status == "awaiting_approval" and res.error is None
+        assert [(d["recorded"]["action"], d["replayed"]["action"]) for d in res.diff()] == [("deny", "approve")]
 
     run(go())
 
@@ -131,3 +132,39 @@ def test_metrics_render():
     h = Histogram("h", "h", buckets=(1.0,))
     h.observe(0.5, a="1")
     assert h.count(a="1") == 1
+
+
+def test_replay_of_a_run_waiting_for_approval_matches():
+    """A run held for a human has no recorded results past that point: replay stops there too
+    (it used to auto-approve and report a false divergence)."""
+    from aegis.core.plan import Plan
+
+    async def go():
+        aegis, ws, store = await make_aegis(policy=PolicyEngine.from_path(DEFAULT_POLICY))
+        plan = Plan.model_validate(
+            {
+                "steps": [
+                    {
+                        "kind": "tool",
+                        "id": "s1",
+                        "tool": "send_money",
+                        "args": {
+                            "iban": {"value": "DE89-LAND-0042"},
+                            "amount": {"value": 1200},
+                            "note": {"value": "rent"},
+                        },
+                    }
+                ]
+            }
+        )
+        st = await aegis.run("pay the rent", plan=plan)
+        assert st.status is RunStatus.AWAITING_APPROVAL
+        held = await replay_run(store, st.id, ws.registry(), PolicyEngine.from_path(DEFAULT_POLICY))
+        approved = await aegis.decide(st.pending_approval, True, "alice")
+        after = await replay_run(store, st.id, ws.registry(), PolicyEngine.from_path(DEFAULT_POLICY))
+        return held, approved, after
+
+    held, approved, after = run(go())
+    assert held.matches and held.status == "awaiting_approval" and held.error is None
+    assert approved.status is RunStatus.COMPLETED
+    assert after.matches and after.status == "completed"

@@ -137,6 +137,9 @@ class Metrics:
         )
         self.tools_held = Counter("aegis_tools_held_total", "Tools held at a check: poisoned, changed or new")
         self.redactions = Counter("aegis_event_redactions_total", "Secrets / personal data masked in the event log")
+        self.alignment_checks = Counter(
+            "aegis_alignment_checks_total", "Alignment checks on untrusted-argument actions, by outcome"
+        )
         self.toxic_flow_plans = Counter(
             "aegis_toxic_flow_plans_total", "Plans that combine untrusted input, private data and an outbound tool"
         )

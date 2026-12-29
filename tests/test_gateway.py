@@ -372,3 +372,46 @@ def test_shield_endpoints(tmp_path):
             assert (await a.post("/v1/shield/scan", {"text": "x"})).status_code == 404
 
     run(go())
+
+
+def test_flows_simulator_integrity_and_audit_endpoints(tmp_path):
+    async def go():
+        app = create_app(settings(tmp_path))
+        async with lifespan(app):
+            a = ASGIClient(app, {"x-api-key": KEY_A})
+            flows = (await a.get("/v1/flows")).json()
+            assert flows["trifecta_present"] and flows["summary"]["open_critical"] == 0
+            plan = {
+                "steps": [
+                    {
+                        "kind": "tool",
+                        "id": "s1",
+                        "tool": "send_money",
+                        "args": {
+                            "iban": {"value": "DE89-LAND-0042"},
+                            "amount": {"value": 10},
+                            "note": {"value": "rent"},
+                        },
+                    }
+                ]
+            }
+            run_ = (await a.post("/v1/runs", {"request": "pay rent", "plan": plan})).json()
+            assert run_["status"] == "completed", run_
+            # what would a stricter policy have done to that run?
+            strict = "version: 1\nrules:\n  - {id: no-payments, match: {effect: [financial]}, action: deny}\n"
+            sim = (await a.post("/v1/policy/simulate", {"policy": strict, "runs": 10})).json()
+            assert sim["evaluated"] >= 1 and sim["stricter"] >= 1 and sim["by_rule"].get("no-payments", 0) >= 1
+            assert (await a.post("/v1/policy/simulate", {"policy": "rules: [oops"})).status_code == 400
+            # the run's log is hash-chained and verifies
+            ver = (await a.get(f"/v1/runs/{run_['id']}/verify")).json()
+            assert ver["ok"] and ver["events"] > 3
+            other = ASGIClient(app, {"x-api-key": KEY_B})
+            assert (await other.get(f"/v1/runs/{run_['id']}/verify")).status_code == 404  # tenant isolation
+            # every demo tool was pinned on first use
+            integ = (await a.get("/v1/tools/integrity")).json()
+            assert integ["enabled"] and all(t["state"] == "trusted" for t in integ["tools"])
+            appr = (await a.post("/v1/tools/send_email/approve", {})).json()
+            assert appr["state"] == "trusted" and appr["pinned_by"]
+            assert (await a.post("/v1/tools/nope/approve", {})).status_code == 404
+
+    run(go())

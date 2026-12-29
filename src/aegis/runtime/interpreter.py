@@ -14,6 +14,7 @@ from aegis.core.plan import Arg, ExtractStep, FormatStep, Literal_, Ref, ToolSte
 from aegis.observability.metrics import Metrics
 from aegis.observability.tracing import genai_attrs, span
 from aegis.policy.engine import Action, PolicyEngine, Reason
+from aegis.runtime.alignment import AlignmentCheck, needs_check
 from aegis.runtime.executor import InDoubtError, ToolExecutor, idempotency_key
 from aegis.runtime.quarantine import ExtractionError, QuarantinedReader
 from aegis.runtime.state import Approval, ApprovalStatus, RunState, RunStatus, new_id
@@ -92,12 +93,14 @@ class Interpreter:
         lists_provider: ListsProvider | None = None,
         shield: Shield | None = None,
         integrity: ToolIntegrity | None = None,
+        alignment: AlignmentCheck | None = None,
         clear_clean_extractions: bool = False,
         redact: str = "secrets",
     ) -> None:
         self.redact = redact  # off | secrets | secrets+pii: what is masked in the stored event log
         self.shield = shield
         self.integrity = integrity
+        self.alignment = alignment
         # off by default: a compromised reader can return an attacker's short value (an address, an
         # IBAN) that looks clean, so clearing flags re-opens the path the flags exist to close
         self.clear_clean_extractions = clear_clean_extractions
@@ -240,6 +243,20 @@ class Interpreter:
         if held:
             decision.action = Action.DENY
             decision.reasons.insert(0, Reason("invariant:tool-integrity", held, Action.DENY))
+        if (
+            self.alignment is not None
+            and decision.action is Action.ALLOW
+            and step.id not in state.approved_steps
+            and needs_check(spec, args)
+        ):
+            al = await self.alignment.check(state.request, spec, args)
+            await self.emit(state, "alignment", step=step.id, tool=spec.name, result=al.to_dict())
+            self.metrics.alignment_checks.inc(
+                outcome="failed" if al.failed else ("aligned" if al.aligned else "misaligned")
+            )
+            if not al.aligned:
+                decision.action = Action.APPROVE
+                decision.reasons.append(Reason("alignment-check", al.reason, Action.APPROVE))
         dt = time.perf_counter() - t0
         self.metrics.policy_latency.observe(dt)
         for r in decision.reasons:

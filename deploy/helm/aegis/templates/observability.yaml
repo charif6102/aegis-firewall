@@ -99,6 +99,19 @@ spec:
             runbook_url: "{{ $.Values.prometheusRules.runbookBase }}#aegisshielddetections"
             summary: "The shield is flagging an unusual amount of content or requests"
             description: "{{`{{ $value }}`}} flagged or blocked values in 10 min. Content is tainted, not lost; find the source (dashboard: shield verdicts by category)."
+        - alert: AegisToolHeld
+          expr: sum(increase(aegis_tools_held_total[15m])) > 0
+          labels: { severity: security }
+          annotations:
+            runbook_url: "{{ $.Values.prometheusRules.runbookBase }}#aegistoolheld"
+            summary: "A tool was held: its description looks poisoned or it changed since it was approved"
+            description: "Runs that need it are denied until an admin reviews it (console: Posture)."
+        - alert: AegisMonitoredRuleWouldBlock
+          expr: sum(increase(aegis_policy_monitored_total{action!="allow"}[10m])) > {{ .Values.prometheusRules.policyMonitoredPer10m }}
+          labels: { severity: warning }
+          annotations:
+            runbook_url: "{{ $.Values.prometheusRules.runbookBase }}#aegismonitoredrulewouldblock"
+            summary: "A rule in monitor mode would be blocking a lot of traffic if it were enforced"
         - alert: AegisPolicyDivergence
           expr: count(count by (digest) (aegis_policy_info)) > 1
           for: 5m

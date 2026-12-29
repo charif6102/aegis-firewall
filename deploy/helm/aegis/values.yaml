@@ -39,6 +39,12 @@ config:
   shieldJudge: ""
   # which scans the judge sees: balanced (uncertain band) | thorough (every user request + wider band) | all
   shieldEscalate: thorough
+  # tool integrity: tofu (clean new tools pinned automatically) | strict (every new tool waits for an admin) | off
+  toolPinning: tofu
+  # masked in the stored event log: off | secrets | secrets+pii
+  redactEvents: secrets
+  # provider spec: a model checks actions whose arguments came from untrusted data ("" = off)
+  alignmentJudge: ""
 
 # Policies ship as a ConfigMap; editing it rolls the pods (checksum annotation).
 policies:
@@ -173,6 +179,7 @@ prometheusRules:
   maxQueueWaitSeconds: 60       # page if the oldest queued run waits longer than this for 5 min
   attackDenialsPer10m: 50       # "injection campaign" threshold
   shieldFlagsPer10m: 100        # flagged/blocked values in 10 min before AegisShieldDetections fires
+  policyMonitoredPer10m: 50     # would-be blocks by monitor-mode rules before AegisMonitoredRuleWouldBlock
   runbookBase: https://github.com/charif6102/aegis-firewall/blob/main/docs/RUNBOOK.md
 
 # Grafana dashboard as a ConfigMap for the Grafana sidecar.

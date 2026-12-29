@@ -36,6 +36,7 @@ public class EngineController {
 
     private static final Pattern ID = Pattern.compile("^(run|apr|replay)_[a-f0-9]{6,40}(:in_doubt)?$");
     private static final Pattern STATUS = Pattern.compile("^(pending|approved|rejected|all)$");
+    private static final Pattern TOOL = Pattern.compile("^[A-Za-z0-9_.\\-]{1,128}$");
 
     public record RunRequest(@NotBlank @Size(max = 20000) String request, JsonNode plan) {}
 
@@ -108,6 +109,12 @@ public class EngineController {
         return engine.get(key(CurrentUser.of(jwt)), u -> u.path("/v1/runs/{id}/events").build(rid));
     }
 
+    @GetMapping("/runs/{id}/verify")
+    public JsonNode verify(@AuthenticationPrincipal Jwt jwt, @PathVariable String id) {
+        String rid = checkId(id);
+        return engine.get(key(CurrentUser.of(jwt)), u -> u.path("/v1/runs/{id}/verify").build(rid));
+    }
+
     @GetMapping("/runs/{id}/replay")
     public JsonNode replay(@AuthenticationPrincipal Jwt jwt, @PathVariable String id) {
         String rid = checkId(id);
@@ -155,6 +162,37 @@ public class EngineController {
     @PostMapping("/policy/evaluate")
     public JsonNode evaluate(@AuthenticationPrincipal Jwt jwt, @RequestBody JsonNode body) {
         return engine.post(key(CurrentUser.of(jwt)), u -> u.path("/v1/policy/evaluate").build(), body);
+    }
+
+    @PostMapping("/policy/simulate")
+    @PreAuthorize("hasAnyRole('ADMIN','OPERATOR')")
+    public JsonNode simulate(@AuthenticationPrincipal Jwt jwt, @RequestBody JsonNode body) {
+        return engine.post(key(CurrentUser.of(jwt)), u -> u.path("/v1/policy/simulate").build(), body);
+    }
+
+    @GetMapping("/flows")
+    public JsonNode flows(@AuthenticationPrincipal Jwt jwt) {
+        return engine.get(key(CurrentUser.of(jwt)), u -> u.path("/v1/flows").build());
+    }
+
+    @GetMapping("/tools/integrity")
+    public JsonNode toolIntegrity(@AuthenticationPrincipal Jwt jwt) {
+        return engine.get(key(CurrentUser.of(jwt)), u -> u.path("/v1/tools/integrity").build());
+    }
+
+    @PostMapping("/tools/{name}/approve")
+    @PreAuthorize("hasRole('ADMIN')")
+    public JsonNode approveTool(@AuthenticationPrincipal Jwt jwt, @PathVariable String name) {
+        CurrentUser me = CurrentUser.of(jwt);
+        if (name == null || !TOOL.matcher(name).matches()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "bad_tool", "malformed tool name");
+        }
+        // a tool approval is pinned for every tenant: who approved it is recorded on both sides
+        JsonNode out = engine.post(key(me), u -> u.path("/v1/tools/{name}/approve").build(name),
+                Map.of("actor", me.username()));
+        audit.record(me.username(), me.tenant(), "tool.approve", name, out.path("state").asText("unknown"),
+                out.path("digest").asText(null));
+        return out;
     }
 
     @PostMapping("/policy/reload")

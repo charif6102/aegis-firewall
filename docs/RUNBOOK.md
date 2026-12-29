@@ -87,3 +87,28 @@ Same signal at 6x over 6 hours. Ticket, not page: investigate during working hou
 4. False positives after a change: roll back the image, or set `config.shield: false` temporarily (the
    policy invariants still protect sensitive arguments without it). Add the text to
    `tests/data/` as a benign example, retrain (`python -m aegis.shield.train`) and redeploy.
+
+## AegisToolHeld
+
+**What it means.** At startup, on a recheck or after an approval on another replica, a tool was held:
+its description or schema contains hidden instructions (tool poisoning), or its manifest differs from
+the version an admin approved (a "rug pull" by an upstream MCP server). A held tool is hidden from the
+planner and every call to it is denied (`invariant:tool-integrity`).
+
+**What to do.**
+1. Console → *Posture* → *Tool integrity*: the row shows what was found (`hidden_instruction_tag`,
+   `shadowing`, `secret_path`…) or which manifest fields changed.
+2. Changed tool: compare with the upstream server's release notes. Unexplained change → keep it held and
+   contact the server's owner; explained → *Approve this version* (admins only, audited).
+3. Poisoned description: do not approve. Remove the upstream or override the tool in `mcp_upstreams`.
+4. `POST /v1/tools/integrity/recheck` re-runs the check without a restart.
+
+## AegisMonitoredRuleWouldBlock
+
+**What it means.** A rule shipped with `mode: monitor` (or the whole policy with `mode: monitor`) would
+have denied or held more calls than the threshold. Nothing was blocked: this is the measurement phase of
+a rollout.
+
+**What to do.** Look at `aegis_policy_monitored_total` by rule and the *Simulate a policy change* card
+(Policy page) with the same rule: if the would-be blocks are attacks, enforce the rule (remove `mode:
+monitor`); if they are legitimate traffic, narrow the rule's `when` before enforcing it.

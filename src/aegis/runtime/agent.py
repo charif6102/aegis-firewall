@@ -6,6 +6,7 @@ from aegis.core.plan import Plan, ToolStep
 from aegis.observability.metrics import Metrics
 from aegis.policy.engine import PolicyEngine
 from aegis.providers.base import Provider
+from aegis.runtime.alignment import AlignmentCheck
 from aegis.runtime.executor import ToolExecutor
 from aegis.runtime.interpreter import Interpreter, ListsProvider
 from aegis.runtime.planner import Planner, PlanningError
@@ -35,6 +36,7 @@ class Aegis:
         shield: Shield | None = None,
         integrity: ToolIntegrity | None = None,
         redact_events: str = "secrets",
+        alignment: AlignmentCheck | None = None,
     ) -> None:
         self.shield = shield
         self.integrity = integrity
@@ -56,6 +58,7 @@ class Aegis:
             lists_provider,
             shield,
             integrity,
+            alignment=alignment,
             redact=redact_events,
         )
 
