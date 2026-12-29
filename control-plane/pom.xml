@@ -19,6 +19,8 @@
 
   <properties>
     <java.version>21</java.version>
+    <!-- CVE-2026-118028: Boot 4.2.0 ships Tomcat 11.0.27; drop this pin once Boot manages >= 11.0.29 -->
+    <tomcat.version>11.0.29</tomcat.version>
   </properties>
 
   <dependencies>
