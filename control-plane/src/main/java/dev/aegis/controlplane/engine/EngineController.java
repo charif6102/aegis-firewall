@@ -1,8 +1,8 @@
 package dev.aegis.controlplane.engine;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 import dev.aegis.controlplane.audit.AuditService;
 import dev.aegis.controlplane.domain.Tenant;
 import dev.aegis.controlplane.domain.TenantRepository;
@@ -92,8 +92,8 @@ public class EngineController {
             body.set("plan", req.plan());
         }
         JsonNode run = engine.post(key(me), u -> u.path("/v1/runs").build(), body);
-        audit.record(me.username(), me.tenant(), "run.create", run.path("id").asText(null),
-                run.path("status").asText("unknown"), req.request());
+        audit.record(me.username(), me.tenant(), "run.create", run.path("id").asString(null),
+                run.path("status").asString("unknown"), req.request());
         return run;
     }
 
@@ -140,7 +140,7 @@ public class EngineController {
         try {
             JsonNode run = engine.post(key(me), u -> u.path("/v1/approvals/{id}").build(aid), body);
             audit.record(me.username(), me.tenant(), d.approved() ? "approval.approve" : "approval.reject", aid,
-                    run.path("status").asText("unknown"), run.path("request").asText(null));
+                    run.path("status").asString("unknown"), run.path("request").asString(null));
             return run;
         } catch (EngineException e) {
             audit.record(me.username(), me.tenant(), "approval.decide", aid, "failure", e.getMessage());
@@ -190,8 +190,8 @@ public class EngineController {
         // a tool approval is pinned for every tenant: who approved it is recorded on both sides
         JsonNode out = engine.post(key(me), u -> u.path("/v1/tools/{name}/approve").build(name),
                 Map.of("actor", me.username()));
-        audit.record(me.username(), me.tenant(), "tool.approve", name, out.path("state").asText("unknown"),
-                out.path("digest").asText(null));
+        audit.record(me.username(), me.tenant(), "tool.approve", name, out.path("state").asString("unknown"),
+                out.path("digest").asString(null));
         return out;
     }
 

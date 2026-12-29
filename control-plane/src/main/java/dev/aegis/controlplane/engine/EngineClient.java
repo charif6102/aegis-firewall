@@ -1,7 +1,8 @@
 package dev.aegis.controlplane.engine;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import dev.aegis.controlplane.config.AegisProperties;
 import java.io.IOException;
 import java.net.URI;
@@ -70,12 +71,12 @@ public class EngineClient {
         try {
             JsonNode err = mapper.readTree(raw).path("error");
             if (err.hasNonNull("code")) {
-                code = err.get("code").asText();
+                code = err.get("code").asString();
             }
             if (err.hasNonNull("message")) {
-                message = err.get("message").asText();
+                message = err.get("message").asString();
             }
-        } catch (IOException ignored) {
+        } catch (JacksonException ignored) {
             // not JSON: keep the generic message
         }
         return new EngineException(status, code, message);
