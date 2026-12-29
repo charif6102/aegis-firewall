@@ -25,3 +25,4 @@ control-plane/data/
 .env
 .commit-message.txt
 results/load/*.json
+dump.rdb
