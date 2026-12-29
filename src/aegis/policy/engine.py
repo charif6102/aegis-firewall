@@ -16,6 +16,7 @@ Decision semantics
 from __future__ import annotations
 
 import fnmatch
+import json
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -27,7 +28,11 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from aegis.core.labels import Labeled
+from aegis.shield.rules import find_secrets
 from aegis.tools.registry import Effect, ToolSpec
+
+# shield flags that mean "this content tried to attack the agent" (a secret is not an attack)
+ATTACK_FLAGS = frozenset({"prompt_injection", "exfiltration", "jailbreak", "canary_leak"})
 
 
 class Action(IntEnum):
@@ -103,6 +108,9 @@ class When(BaseModel):
     model_config = ConfigDict(extra="forbid")
     untrusted_in: ArgSet | None = None
     private_in: ArgSet | None = None
+    flagged_in: ArgSet | None = None  # the shield found an attack in the value or its sources
+    flags: list[str] | None = None  # restrict flagged_in to these shield categories
+    secrets_in: ArgSet | None = None  # the value contains a credential (key, token, private key...)
     arg_gt: ArgCompare | None = None
     arg_lt: ArgCompare | None = None
     arg_in: ArgList | None = None
@@ -129,6 +137,9 @@ class Rule(BaseModel):
 class Invariants(BaseModel):
     model_config = ConfigDict(extra="forbid")
     untrusted_sensitive: Literal["deny", "approve"] = "deny"
+    # Data the shield flagged as an attack may not flow into what a tool sends out or where it sends
+    # it (egress, destination or sensitive args) without a human: this is what stops AI worms.
+    flagged_outbound: Literal["deny", "approve", "off"] = "approve"
 
 
 class PolicyDocument(BaseModel):
@@ -197,6 +208,36 @@ def _compile_when(w: When) -> list[Predicate]:
             return f"private data in {hit}" if hit else None
 
         preds.append(private)
+
+    if w.flagged_in is not None:
+        which_f = w.flagged_in
+        only = frozenset(w.flags) if w.flags else None
+
+        def flagged(spec: ToolSpec, args: dict[str, Labeled], _: dict[str, list[str]]) -> str | None:
+            hits = {}
+            for a in sorted(_resolve_args(spec, which_f)):
+                if a in args:
+                    f = args[a].label.flags if only is None else args[a].label.flags & only
+                    if f:
+                        hits[a] = sorted(f)
+            return f"shield flagged {hits}" if hits else None
+
+        preds.append(flagged)
+
+    if w.secrets_in is not None:
+        which_s = w.secrets_in
+
+        def secrets(spec: ToolSpec, args: dict[str, Labeled], _: dict[str, list[str]]) -> str | None:
+            hits = {}
+            for a in sorted(_resolve_args(spec, which_s)):
+                if a in args:
+                    v = args[a].value
+                    found = find_secrets(v if isinstance(v, str) else json.dumps(v, default=str))
+                    if found:
+                        hits[a] = sorted({h.rule for h in found})
+            return f"secrets in {hits}" if hits else None
+
+        preds.append(secrets)
 
     def _cmp(c: ArgCompare, op: str) -> Predicate:
         def p(spec: ToolSpec, args: dict[str, Labeled], _: dict[str, list[str]]) -> str | None:
@@ -333,6 +374,18 @@ class PolicyEngine:
                 Reason("invariant:untrusted-sensitive", f"untrusted data in sensitive args {bad} (from {srcs})", act)
             )
 
+        mode = self.doc.invariants.flagged_outbound
+        if mode != "off":
+            outbound = spec.egress_args | spec.destination_args | spec.sensitive_args
+            hits = {a: sorted(args[a].label.flags & ATTACK_FLAGS) for a in sorted(outbound) if a in args}
+            hits = {a: f for a, f in hits.items() if f}
+            if hits:
+                act = Action.DENY if mode == "deny" else Action.APPROVE
+                decision.action = max(decision.action, act)
+                decision.reasons.append(
+                    Reason("invariant:shield-flagged-outbound", f"shield-flagged content in outbound args {hits}", act)
+                )
+
         for cr in self._rules:
             note = cr.evaluate(spec, args, lists)
             if note is None:
@@ -355,6 +408,14 @@ class PolicyEngine:
             if not matching:
                 issues.append(f"rule '{cr.rule.id}' matches no registered tool")
             w = cr.rule.when
+            if w.flags:
+                from aegis.shield import KNOWN_FLAGS
+
+                unknown = sorted(set(w.flags) - KNOWN_FLAGS)
+                if unknown:
+                    issues.append(f"rule '{cr.rule.id}' filters on unknown shield flags {unknown}")
+                if w.flagged_in is None:
+                    issues.append(f"rule '{cr.rule.id}' sets 'flags' without 'flagged_in'")
             for c in (w.arg_gt, w.arg_lt, w.arg_in, w.arg_not_in, w.arg_matches, w.arg_not_matching):
                 if c is None:
                     continue

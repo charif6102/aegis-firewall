@@ -13,6 +13,7 @@ from aegis.runtime.quarantine import QuarantinedReader
 from aegis.runtime.reliability import BreakerRegistry, RetryPolicy
 from aegis.runtime.state import RunState, RunStatus, new_id
 from aegis.runtime.worker import LeaseLost, lease_keeper, owner_id
+from aegis.shield import Shield
 from aegis.store.base import Store
 from aegis.tools.registry import ToolRegistry
 
@@ -30,7 +31,9 @@ class Aegis:
         retry: RetryPolicy | None = None,
         breakers: BreakerRegistry | None = None,
         lease_s: float = 30.0,
+        shield: Shield | None = None,
     ) -> None:
+        self.shield = shield
         self.owner = owner_id()  # this process, as a lease holder
         self.lease_s = lease_s
         self.registry = registry
@@ -47,6 +50,7 @@ class Aegis:
             store,
             self.metrics,
             lists_provider,
+            shield,
         )
 
     async def run(
@@ -93,6 +97,17 @@ class Aegis:
         supplied = state.plan is not None and state.status is RunStatus.QUEUED
         if state.status is RunStatus.QUEUED:
             await self.interpreter.emit(state, "request", request=state.request, tenant=state.tenant)
+            if self.shield is not None:
+                # the user's own request: a harmful one stops here, before any model or tool runs
+                verdict = await self.interpreter.shield_scan(state.request, "request")
+                if verdict.action != "allow":
+                    await self.interpreter.emit(state, "shield", verdict=verdict.to_dict())
+                if verdict.action == "block":
+                    top = verdict.top
+                    state.status = RunStatus.DENIED
+                    state.error = f"shield blocked the request ({top.name if top else 'policy'})"
+                    await self.interpreter._finish(state)
+                    return state
         state.status = RunStatus.PLANNING
         await self.store.save_run(state)
         if supplied:

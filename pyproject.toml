@@ -66,6 +66,8 @@ ignore = ["S101", "RUF001", "RUF003"]
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S", "BLE"]
 "src/aegis/redteam/*" = ["S311"]
+# training-data grammar: long template strings are data, and its randomness is not for security
+"src/aegis/shield/synth.py" = ["S311", "E501", "UP031"]
 # build tool: runs fixed docker/ldd commands; long lines are inside the embedded probe script
 "deploy/docker/build_offline_base.py" = ["S603", "S607", "E501"]
 

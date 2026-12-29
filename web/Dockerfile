@@ -19,7 +19,12 @@ RUN if [ "$RUN_TESTS" = "true" ]; then npm test; fi && touch /tested
 
 # 3) runtime: no npm, no build tools, non-root, read-only friendly
 FROM node:24-alpine
-RUN addgroup -S -g 10001 aegis && adduser -S -D -H -u 10001 -G aegis aegis
+# Patched OS packages; then remove the package managers the base image ships (npm, npx, corepack,
+# yarn): nothing runs them at runtime, and their bundled dependencies are what scanners flag.
+RUN apk upgrade --no-cache \
+ && rm -rf /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+           /usr/local/bin/yarn /usr/local/bin/yarnpkg /opt/yarn-* \
+ && addgroup -S -g 10001 aegis && adduser -S -D -H -u 10001 -G aegis aegis
 WORKDIR /app
 COPY --from=bff-test /tested /tmp/.tested
 COPY bff/package.json ./

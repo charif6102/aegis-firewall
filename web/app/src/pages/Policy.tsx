@@ -66,6 +66,10 @@ export function Policy({ isAdmin }: { isAdmin: boolean }) {
                 <b>Built-in invariant</b> · untrusted data in a tool&apos;s sensitive arguments →{" "}
                 <Badge kind={doc.invariants.untrusted_sensitive}>{doc.invariants.untrusted_sensitive}</Badge>
               </div>
+              <div className="invariant">
+                <b>Built-in invariant</b> · content the shield flagged as an attack in a tool&apos;s outbound arguments →{" "}
+                <Badge kind={doc.invariants.flagged_outbound ?? "approve"}>{doc.invariants.flagged_outbound ?? "approve"}</Badge>
+              </div>
               <table className="section-gap">
                 <thead><tr><th>Rule</th><th>Applies to</th><th>When</th><th>Action</th></tr></thead>
                 <tbody>

@@ -10,6 +10,7 @@ export interface LabelInfo {
   sources: string[];
   sensitivity: "public" | "private";
   trust: "trusted" | "untrusted";
+  flags?: string[];
 }
 
 export interface LabeledValue {
@@ -94,7 +95,7 @@ export interface PolicyRule {
 
 export interface PolicyDoc {
   name: string;
-  invariants: { untrusted_sensitive: string };
+  invariants: { untrusted_sensitive: string; flagged_outbound?: string };
   lists: Record<string, string[]>;
   rules: PolicyRule[];
 }
@@ -151,4 +152,47 @@ export interface UserRow {
   role: Role;
   enabled: boolean;
   createdAt: string;
+}
+
+export interface ShieldFinding {
+  name: string;
+  score: number;
+  source: string;
+  view: string;
+  evidence?: string;
+}
+
+export interface ShieldVerdict {
+  action: "allow" | "flag" | "block";
+  side: "content" | "request" | "output";
+  categories: ShieldFinding[];
+  views: string[];
+  latency_ms: number;
+  escalated: boolean;
+}
+
+export interface ShieldCategory {
+  name: string;
+  side: string;
+  severity: string;
+  flag_at: number;
+  block_at: number | null;
+  disallowed: string;
+  allowed: string;
+}
+
+export interface ShieldInfo {
+  enabled: boolean;
+  judge?: boolean;
+  uncertain_band?: [number, number];
+  constitution?: { version: number; categories: ShieldCategory[] };
+  model?: { probes: { category: string; side: string; weights: number }[]; trained_at?: number };
+  evaluation?: {
+    attack_detection_rate: number;
+    false_positive_rate: number;
+    attacks: number;
+    benign: number;
+    latency_ms: { p50: number; p99: number };
+    by_slice: Record<string, { rate: number; n: number }>;
+  } | null;
 }

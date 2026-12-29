@@ -166,6 +166,17 @@ public class EngineController {
         return out;
     }
 
+    // ------------------------------------------------------------------ shield
+    @GetMapping("/shield")
+    public JsonNode shield(@AuthenticationPrincipal Jwt jwt) {
+        return engine.get(key(CurrentUser.of(jwt)), u -> u.path("/v1/shield").build());
+    }
+
+    @PostMapping("/shield/scan")
+    public JsonNode shieldScan(@AuthenticationPrincipal Jwt jwt, @RequestBody JsonNode body) {
+        return engine.post(key(CurrentUser.of(jwt)), u -> u.path("/v1/shield/scan").build(), body);
+    }
+
     @GetMapping("/benchmark")
     public JsonNode benchmark(@AuthenticationPrincipal Jwt jwt) {
         return engine.get(key(CurrentUser.of(jwt)), u -> u.path("/v1/benchmark").build());

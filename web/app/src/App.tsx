@@ -10,6 +10,7 @@ import { Overview } from "./pages/Overview";
 import { Playground } from "./pages/Playground";
 import { Policy } from "./pages/Policy";
 import { RunDetail, Runs } from "./pages/Runs";
+import { Shield } from "./pages/Shield";
 import { Tools } from "./pages/Tools";
 import type { Approval, User } from "./types";
 
@@ -20,6 +21,7 @@ const PAGES = [
   { id: "approvals", title: "Approvals" },
   { id: "runs", title: "Runs" },
   { id: "policy", title: "Policy" },
+  { id: "shield", title: "Shield" },
   { id: "tools", title: "Tools" },
   { id: "benchmark", title: "Benchmark" },
   { id: "admin", title: "Users & audit", admin: true },
@@ -66,6 +68,7 @@ function Shell({ user, onSignOut }: { user: User; onSignOut: () => void }) {
     case "approvals": body = <Approvals canAct={canAct} onChange={() => void approvals.reload()} />; break;
     case "runs": body = rest[0] ? <RunDetail id={rest[0]} canAct={canAct} /> : <Runs />; break;
     case "policy": body = <Policy isAdmin={isAdmin} />; break;
+    case "shield": body = <Shield />; break;
     case "tools": body = <Tools />; break;
     case "benchmark": body = <Benchmark />; break;
     case "admin": body = isAdmin ? <Admin me={user.username} /> : <div className="error-box">Admins only.</div>; break;

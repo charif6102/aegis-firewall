@@ -10,7 +10,8 @@ WORKDIR /src
 RUN python -m venv /opt/venv
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN /opt/venv/bin/pip install ".[postgres,redis,otel,fast]"
+RUN /opt/venv/bin/pip install ".[postgres,redis,otel,fast]" \
+ && /opt/venv/bin/pip uninstall -y pip setuptools wheel   # no installers in the runtime venv
 
 FROM ${PYTHON_IMAGE} AS runtime
 ARG VERSION=0.1.0
@@ -22,7 +23,10 @@ ENV PATH=/opt/venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     AEGIS_POLICY_PATH=/app/policies \
     AEGIS_STORE_URL=sqlite:////data/aegis.db
-RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin aegis \
+# Patched OS packages, no pip in the runtime image, non-root user
+RUN apt-get update && apt-get upgrade -y --no-install-recommends && rm -rf /var/lib/apt/lists/* \
+ && (python -m pip uninstall -y pip setuptools wheel || true) \
+ && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin aegis \
  && mkdir -p /data && chown 10001:10001 /data
 COPY --from=build /opt/venv /opt/venv
 COPY policies/default.yaml /app/policies/default.yaml

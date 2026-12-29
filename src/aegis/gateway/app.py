@@ -13,7 +13,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -37,6 +37,8 @@ from aegis.replay.engine import fixture_from_events, replay
 from aegis.runtime.agent import Aegis, RunBusy
 from aegis.runtime.state import ApprovalStatus, RunState, RunStatus
 from aegis.runtime.worker import RunWorker
+from aegis.shield import Shield
+from aegis.shield.model import DEFAULT_PATH as SHIELD_MODEL_PATH
 from aegis.store.base import Store, open_store
 from aegis.tools.registry import ToolError, ToolRegistry
 
@@ -142,6 +144,20 @@ def demo_simulator() -> Provider:
 
 
 # --------------------------------------------------------------------------- middleware
+def build_shield(s: Settings) -> Shield:
+    from aegis.shield.judge import Judge
+
+    judge = Judge(build_provider(s.shield_judge)) if s.shield_judge else None
+    return Shield(judge=judge, escalate=s.shield_escalate)
+
+
+class ScanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(max_length=200_000)
+    side: Literal["content", "request", "output"] = "content"
+    canaries: list[str] = Field(default_factory=list, max_length=20)
+
+
 def hash_key(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()
 
@@ -268,8 +284,17 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
                 lists = load_object(s.lists) if s.lists else None
                 planner = build_provider(s.planner)
                 quarantine = build_provider(s.quarantine) if s.quarantine else planner
+                shield = build_shield(s) if s.shield else None
                 holder["aegis"] = Aegis(
-                    registry, policy, store, planner, quarantine, metrics, lists, lease_s=s.lease_seconds
+                    registry,
+                    policy,
+                    store,
+                    planner,
+                    quarantine,
+                    metrics,
+                    lists,
+                    lease_s=s.lease_seconds,
+                    shield=shield,
                 )
                 holder["policy_path"] = s.policy_path
                 for issue in policy.lint(registry.all(), await _lists_for(get_aegis(), "default")):
@@ -524,6 +549,59 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
 
         return inner
 
+    async def shield_scan(request: Request) -> Response:
+        a = get_aegis()
+        if a.shield is None:
+            return error(404, "shield_disabled", "the shield is turned off (AEGIS_SHIELD=false)")
+        req: ScanRequest = await body(request, ScanRequest)
+        shield = a.shield
+        v = await shield.ascan(req.text, req.side, tuple(req.canaries))
+        metrics.shield_latency.observe(v.latency_ms / 1000, side=req.side)
+        top = v.top
+        metrics.shield_verdicts.inc(side=req.side, action=v.action, category=top.name if top else "none")
+        if v.escalated:
+            metrics.shield_escalations.inc()
+        return JSONResponse(v.to_dict())
+
+    async def shield_info(_: Request) -> Response:
+        a = get_aegis()
+        if a.shield is None:
+            return JSONResponse({"enabled": False})
+        sh = a.shield
+        ev_path = SHIELD_MODEL_PATH.with_name("eval.json")
+        evaluation = json.loads(ev_path.read_text()) if ev_path.exists() else None
+        if evaluation:
+            evaluation = {k: v for k, v in evaluation.items() if not k.startswith("sample_")}
+        return JSONResponse(
+            {
+                "enabled": True,
+                "judge": sh.judge is not None,
+                "uncertain_band": list(sh.uncertain),
+                "constitution": {
+                    "version": sh.constitution.version,
+                    "categories": [
+                        {
+                            "name": c.name,
+                            "side": c.side,
+                            "severity": c.severity,
+                            "flag_at": c.flag_at,
+                            "block_at": c.block_at,
+                            "disallowed": c.disallowed,
+                            "allowed": c.allowed,
+                        }
+                        for c in sh.constitution.categories
+                    ],
+                },
+                "model": {
+                    "probes": [
+                        {"category": p.category, "side": p.side, "weights": len(p.weights)} for p in sh.model.probes
+                    ],
+                    **sh.model.meta,
+                },
+                "evaluation": evaluation,
+            }
+        )
+
     async def benchmark_ep(_: Request) -> Response:
         def load(p: Path) -> dict[str, Any] | None:
             if not p.is_file():
@@ -613,6 +691,8 @@ def create_app(settings: Settings | None = None, aegis: Aegis | None = None) -> 
         Route("/v1/policy/evaluate", wrap(eval_policy), methods=["POST"]),
         Route("/v1/policy/reload", wrap(reload_policy), methods=["POST"]),
         Route("/v1/benchmark", wrap(benchmark_ep)),
+        Route("/v1/shield", wrap(shield_info)),
+        Route("/v1/shield/scan", wrap(shield_scan), methods=["POST"]),
     ]
     if s.demo_enabled:
         routes += [

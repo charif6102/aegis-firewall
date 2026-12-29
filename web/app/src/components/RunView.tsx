@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api } from "../api";
-import type { Decision, LabeledValue, PlanStep, Run, RunEvent } from "../types";
+import type { Decision, LabeledValue, PlanStep, Run, RunEvent, ShieldVerdict } from "../types";
 import { Badge, Json, TrustChip, short } from "./ui";
 
 const KIND_LABEL: Record<string, string> = { tool: "Tool call", extract: "Quarantined read", format: "Template" };
@@ -22,7 +22,14 @@ export function RunView({ run, events, canAct, onChange }: {
   const steps = run.plan?.steps ?? [];
   const policy = new Map<string, { decision: Decision; args: Record<string, LabeledValue> }>();
   const results = new Map<string, RunEvent>();
+  const shield = new Map<string, ShieldVerdict>();
+  let requestVerdict: ShieldVerdict | null = null;
   for (const e of events) {
+    if (e.type === "shield") {
+      const v = e.verdict as ShieldVerdict;
+      if (e.step) shield.set(e.step, v);
+      else requestVerdict = v;
+    }
     if (e.type === "policy" && e.step) {
       policy.set(e.step, { decision: e.decision as Decision, args: (e.args ?? {}) as Record<string, LabeledValue> });
     }
@@ -51,6 +58,7 @@ export function RunView({ run, events, canAct, onChange }: {
         <Badge kind={run.status} />
       </div>
 
+      {requestVerdict && <ShieldNote verdict={requestVerdict} what="the request" />}
       {steps.length === 0 && <div className="muted section-gap">No plan was produced.</div>}
       <ol className="steps">
         {steps.map((step, i) => {
@@ -100,13 +108,14 @@ export function RunView({ run, events, canAct, onChange }: {
                   <code className="truncate">{short(value.value, 80)}</code>
                 </div>
               )}
+              {shield.get(step.id) && <ShieldNote verdict={shield.get(step.id)!} what="this output" />}
               {res && <Json value={res.type === "extract" ? res.output : res.result} summary="raw output" />}
             </li>
           );
         })}
       </ol>
 
-      {run.status === "denied" && <div className="error-box">Blocked by policy. {run.error}</div>}
+      {run.status === "denied" && <div className="error-box">Blocked. {run.error}</div>}
       {run.status === "rejected" && <div className="error-box">{run.error}</div>}
       {run.status === "failed" && <div className="error-box">{run.error}</div>}
       {run.status === "completed" && <div className="ok-box">Completed. Every tool call passed the policy checks.</div>}
@@ -124,6 +133,23 @@ export function RunView({ run, events, canAct, onChange }: {
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+/** What the shield found, under the step whose data it scanned. */
+function ShieldNote({ verdict, what }: { verdict: ShieldVerdict; what: string }) {
+  const verb = verdict.action === "block" ? "blocked" : "flagged";
+  return (
+    <div className={`shield-note ${verdict.action}`}>
+      <b>Shield {verb} {what}</b>
+      {verdict.categories.map((c) => (
+        <span key={c.name} className="small">
+          {" · "}{c.name.replace(/_/g, " ")} {Math.round(c.score * 100)}%
+          <span className="muted"> ({c.source}{c.view !== "text" ? `, found in ${c.view}` : ""})</span>
+        </span>
+      ))}
+      {verdict.escalated && <span className="muted small"> · judged by the stage-2 model</span>}
     </div>
   );
 }

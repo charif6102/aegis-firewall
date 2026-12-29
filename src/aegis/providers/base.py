@@ -13,7 +13,7 @@ from aegis.runtime.reliability import (
     call_with_retry,
 )
 
-Purpose = Literal["planner", "quarantine", "agent"]
+Purpose = Literal["planner", "quarantine", "agent", "shield"]
 
 
 class ProviderError(Exception):

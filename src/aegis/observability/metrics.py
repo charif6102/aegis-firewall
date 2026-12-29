@@ -123,8 +123,23 @@ class Metrics:
 
         self.policy_info = Gauge("aegis_policy_info", "1 for the policy this process enforces, by content digest")
         self.purged_runs = Counter("aegis_purged_runs_total", "Finished runs deleted by the retention job")
+        self.shield_verdicts = Counter(
+            "aegis_shield_verdicts_total", "Shield verdicts by side (content, request, output), action and top category"
+        )
+        self.shield_latency = Histogram(
+            "aegis_shield_scan_seconds",
+            "Shield scan time per value (stage 1, plus the judge when it was consulted)",
+            buckets=(0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5),
+        )
+        self.shield_escalations = Counter("aegis_shield_escalations_total", "Scans that consulted the stage-2 judge")
         # unlabeled counters exist at 0 from the start, so rate()/increase() and alerts see them
-        for c in (self.lease_takeovers, self.leases_lost, self.rate_limit_degraded, self.purged_runs):
+        for c in (
+            self.lease_takeovers,
+            self.leases_lost,
+            self.rate_limit_degraded,
+            self.purged_runs,
+            self.shield_escalations,
+        ):
             c.inc(0)
 
     def render(self) -> str:

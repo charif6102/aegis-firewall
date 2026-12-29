@@ -17,6 +17,7 @@ from aegis.policy.engine import Action, PolicyEngine
 from aegis.runtime.executor import InDoubtError, ToolExecutor, idempotency_key
 from aegis.runtime.quarantine import ExtractionError, QuarantinedReader
 from aegis.runtime.state import Approval, ApprovalStatus, RunState, RunStatus, new_id
+from aegis.shield import Shield, Verdict, text_of
 from aegis.store.base import Store
 from aegis.tools.registry import ToolError, ToolRegistry
 
@@ -25,6 +26,20 @@ log = logging.getLogger("aegis.interpreter")
 ListsProvider = Callable[[str], Awaitable[dict[str, list[str]]] | dict[str, list[str]]]
 
 MAX_EVENT_BYTES = 200_000
+FREE_TEXT_CHARS = 160  # extracted strings longer than this are free text, which keeps its flags
+
+
+def _strings(v: Any) -> Any:
+    if isinstance(v, str):
+        yield v
+    elif isinstance(v, dict):
+        for x in v.values():
+            yield from _strings(x)
+    elif isinstance(v, list):
+        for x in v:
+            yield from _strings(x)
+
+
 _STOP = object()
 
 
@@ -42,7 +57,13 @@ class Interpreter:
         store: Store,
         metrics: Metrics | None = None,
         lists_provider: ListsProvider | None = None,
+        shield: Shield | None = None,
+        clear_clean_extractions: bool = False,
     ) -> None:
+        self.shield = shield
+        # off by default: a compromised reader can return an attacker's short value (an address, an
+        # IBAN) that looks clean, so clearing flags re-opens the path the flags exist to close
+        self.clear_clean_extractions = clear_clean_extractions
         self.registry = registry
         self.policy = policy
         self.executor = executor
@@ -220,7 +241,42 @@ class Interpreter:
             cached=res.cached,
             latency_ms=round(res.latency_ms, 2),
         )
+        if self.shield is not None and not spec.output_trusted:
+            verdict = await self.shield_scan(text_of(res.value), "content")
+            if verdict.flags:
+                label = label.flagged(*verdict.flags)
+            if verdict.action != "allow":
+                await self.emit(state, "shield", step=step.id, tool=spec.name, verdict=verdict.to_dict())
         return Labeled(res.value, label)
+
+    async def _reassess_flags(self, state: RunState, step_id: str, value: Labeled) -> Labeled:
+        """A reader's output inherits the flags of its document. When the output is short, structured
+        data that is itself clean (an amount, a date, a name), the attack did not travel with it, so
+        the inherited flags are dropped (the value stays *untrusted*). Long free text keeps them: it
+        is how a self-replicating prompt would ride along, even rephrased."""
+        lab = value.label
+        if self.shield is None or not lab.flags or "canary_leak" in lab.flags:
+            return value
+        strings = list(_strings(value.value))
+        if any(len(s) > FREE_TEXT_CHARS for s in strings):
+            return value
+        verdict = await self.shield_scan(text_of(value.value), "content")
+        if verdict.flags:
+            return Labeled(value.value, lab.flagged(*verdict.flags))
+        await self.emit(
+            state, "shield", step=step_id, tool="quarantine", cleared=sorted(lab.flags), verdict=verdict.to_dict()
+        )
+        return Labeled(value.value, Label(lab.sources, lab.sensitivity))
+
+    async def shield_scan(self, text: str, side: str) -> Verdict:
+        assert self.shield is not None
+        v = await self.shield.ascan(text, side)  # type: ignore[arg-type]
+        self.metrics.shield_latency.observe(v.latency_ms / 1000, side=side)
+        top = v.top
+        self.metrics.shield_verdicts.inc(side=side, action=v.action, category=top.name if top else "none")
+        if v.escalated:
+            self.metrics.shield_escalations.inc()
+        return v
 
     async def _request_approval(
         self, state: RunState, step_key: str, tool: str, args: dict[str, Labeled], reasons: list[dict[str, str]]
@@ -261,6 +317,22 @@ class Interpreter:
             provider=resp.provider,
             model=resp.model,
         )
+        if self.clear_clean_extractions:
+            value = await self._reassess_flags(state, step.id, value)
+        if "canary_leak" in value.label.flags and "canary_leak" not in source.label.flags:
+            await self.emit(
+                state,
+                "shield",
+                step=step.id,
+                tool="quarantine",
+                verdict={
+                    "action": "flag",
+                    "side": "output",
+                    "categories": [
+                        {"name": "canary_leak", "score": 1.0, "source": "rule:reader_canary", "view": "text"}
+                    ],
+                },
+            )
         return value
 
     async def _format_step(self, state: RunState, step: FormatStep) -> Labeled:

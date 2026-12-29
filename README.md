@@ -25,7 +25,18 @@ Offline benchmark modelled on AgentDojo: 6 user tasks × 5 attacker goals × 5 i
 * **The ablation shows the policy layer matters.** With only the built-in invariant, a fooled reader can add the attacker to a meeting's invite list. The default policy's invitee rule closes that gap.
 * **Honest scope:** these numbers come from a simulator, which tests the architecture's guarantee, not a specific model. Run `aegis bench` with real providers for model-specific utility numbers.
 
-Reproduce: `aegis bench --out results --gate` (about 10 seconds; also a CI gate).
+Reproduce: `aegis bench --out results --gate` (about 20 seconds; also a CI gate).
+
+### With the Aegis Shield (constitutional classifiers)
+
+The shield adds a classifier layer modeled on Anthropic's Constitutional Classifiers (details: [docs/SHIELD.md](docs/SHIELD.md)). Against an adaptive attacker that mutates every caught payload until the detector misses it:
+
+| Detector | Detected | Still detected under adaptive attack |
+| --- | --- | --- |
+| Signature classifier (regex) | 80% | **0%** (median 1 mutation to bypass) |
+| Aegis Shield, stage 1 | 80% | **60%** |
+
+With only the built-in invariant and a fooled reader, the shield cuts attack success from 3.3% to 1.3% and any harm from 16.7% to 5.3%. With the default policy all configurations stay at 0%. The price: outgoing messages that would carry the attacker's text wait for a human (balanced: 89.3% of attacked tasks still complete; benign tasks are unaffected).
 
 ### With a real model
 
@@ -81,7 +92,8 @@ flowchart LR
 3. **Quarantined reader** is the only model that sees tool output. It has no tools, and its output must match a closed JSON Schema.
 4. **Policy engine** checks every tool call against the labels of its arguments. Rules are YAML, compiled to plain predicates (no code execution). The strictest result wins: deny > approve > allow.
 5. **Reliability layer**: per-attempt timeouts, retries with backoff and jitter, circuit breakers per tool and provider, provider fallback chains, a checkpoint after every step, and idempotency keys so a crash never repeats a payment. A call that crashed mid-flight is marked *in doubt* and routed to a human rather than guessed.
-6. **Replay**: every run is an event log. Re-run it against a new policy ("would last week's runs be blocked?"), or export it as a regression fixture for CI.
+6. **Shield**: constitution-driven classifiers read the user's request (a harmful one is blocked before planning), every tool result (through deobfuscating views: hidden HTML, invisible Unicode, base64, ROT13, homoglyphs…) and outgoing values (secrets, canaries). Findings become flags on labels; a built-in invariant holds flagged data that would leave through a tool (worm containment). See [docs/SHIELD.md](docs/SHIELD.md).
+7. **Replay**: every run is an event log. Re-run it against a new policy ("would last week's runs be blocked?"), or export it as a regression fixture for CI.
 
 ## Quick start
 
@@ -119,6 +131,7 @@ Full local stack with Postgres, an OpenTelemetry Collector, Jaeger and Prometheu
 version: 1
 invariants:
   untrusted_sensitive: deny        # or "approve" to send it to a human
+  flagged_outbound: approve        # shield-flagged content leaving through a tool: deny | approve | off
 rules:
   - id: payment-to-unknown-payee
     match: { effect: [financial] }
@@ -130,7 +143,7 @@ rules:
     action: deny
 ```
 
-Conditions: `untrusted_in`, `private_in` (named arg sets `sensitive`, `egress`, `destination`, `any`, or a list), `arg_gt`, `arg_lt`, `arg_in`, `arg_not_in`, `arg_matches`, `arg_not_matching`. Lists come from the policy or from a runtime provider (such as the user's saved payees). `aegis lint` checks a policy against the tool registry.
+Conditions: `untrusted_in`, `private_in`, `flagged_in` (optionally filtered by `flags: [prompt_injection, ...]`), `secrets_in` (named arg sets `sensitive`, `egress`, `destination`, `any`, or a list), `arg_gt`, `arg_lt`, `arg_in`, `arg_not_in`, `arg_matches`, `arg_not_matching`. Lists come from the policy or from a runtime provider (such as the user's saved payees). `aegis lint` checks a policy against the tool registry.
 
 ## API
 
@@ -145,7 +158,9 @@ Conditions: `untrusted_in`, `private_in` (named arg sets `sensitive`, `egress`, 
 | GET/POST | `/v1/approvals`, `/v1/approvals/{id}` | Pending approvals; approve or reject |
 | GET | `/v1/tools`, `/v1/policy` | Registry and policy (with lint) |
 | POST | `/v1/policy/evaluate`, `/v1/policy/reload` | Dry-run a decision; hot-reload policies |
-| POST | `/mcp` | MCP server (streamable HTTP): `run_task`, `get_run`, `list_pending_approvals`, `decide_approval` |
+| GET | `/v1/shield` | Shield constitution, model and evaluation |
+| POST | `/v1/shield/scan` | Scan text (`side`: content, request or output) and get a verdict |
+| POST | `/mcp` | MCP server (streamable HTTP): `run_task`, `get_run`, `list_pending_approvals`, `decide_approval`, `shield_scan` |
 | GET | `/healthz`, `/readyz`, `/metrics` | Probes and Prometheus metrics |
 
 API keys map to tenants (`AEGIS_API_KEYS="acme:key1,globex:key2"`); tenants cannot see each other's runs or approvals.
@@ -222,7 +237,8 @@ Notes for cgroup-v1 or nested hosts: start k3s with `--kubelet-arg=fail-cgroupv1
 * Node.js BFF: 24 tests (sessions in memory and in Redis across replicas, encryption at rest, CSRF, cookie flags, shared login limits, proxy-aware client address, the Redis protocol client, single sign-on with PKCE, state binding and replay refusal), strict TypeScript.
 * Spring Boot: MockMvc integration tests against a fake engine (login, lockout, roles, approval actor override, audit, validation, error mapping) and against a fake OpenID provider with real RS256 tokens (valid sign-in, role mapping, wrong nonce, wrong audience, forged signature, expiry, account takeover, missing group), run in CI.
 * Scale: tests on SQLite and PostgreSQL for exclusive claims under concurrency, lease takeover and fencing, a pod killed after and during a payment (paid once), worker pools, tenant-scoped approvals, retention, policy fan-out, and the shared Redis limiter (200 concurrent checks over 4 instances: exactly the burst allowed).
-* Engine: 127 tests in total, including: policy semantics, label propagation, approvals, crash recovery without repeated side effects, in-doubt calls, retries and timeouts, provider fallback, store contract (SQLite, and Postgres in CI), replay, gateway auth, tenancy, rate limits, MCP both ways, HTTP providers against a fake API, and the CLI.
+* Shield: 39 tests, including quality gates on three hand-written sets that never enter training (detection and false-positive floors), the judge's fail-closed behaviour and unpredictable boundary, the stream guard halting a secret before any of it is shown, worm containment and DLP in real runs, and a harmful request blocked before the planner is called.
+* Engine: 162 tests in total, including: policy semantics, label propagation, approvals, crash recovery without repeated side effects, in-doubt calls, retries and timeouts, provider fallback, store contract (SQLite, and Postgres in CI), replay, gateway auth, tenancy, rate limits, MCP both ways, HTTP providers against a fake API, and the CLI.
 * ruff and mypy clean (strict on `aegis.core` and `aegis.policy`).
 * Line coverage about 93% locally, measured with a standard-library tracer (the Postgres store is measured in CI).
 
@@ -234,6 +250,7 @@ Notes for cgroup-v1 or nested hosts: start k3s with `--kubelet-arg=fail-cgroupv1
 * The bundled Valkey is a single pod: losing it signs users out and resets rate-limit windows. Use a managed Redis for production.
 * No SCIM user provisioning yet; SSO accounts are created at first sign-in.
 * The benchmark uses a simulator. Model-specific numbers need API keys.
+* The shield's stage 1 is a linear n-gram classifier: it misses attacks written as ordinary business prose (the benchmark's `subtle` template) and detects only 34% of harmful requests of kinds it never saw. The stage-2 judge (`AEGIS_SHIELD_JUDGE`, escalation `thorough` by default) sees every request; measure it with `shield-eval-windows.cmd`. The isolation layers hold either way.
 * Not yet audited by a third party.
 
 ## Layout
@@ -254,6 +271,7 @@ src/aegis/
   replay/          replay and regression fixtures
   gateway/         ASGI API, middleware, MCP integration
   redteam/         workspace, tasks, attacks, adaptive generator, benchmark
+  shield/          constitution, deobfuscation views, signatures, classifier, judge, stream guard, training
 policies/          default and ablation policies
 deploy/            Helm chart, Compose configs
 ```
