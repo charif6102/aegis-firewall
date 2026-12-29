@@ -24,10 +24,10 @@ export function RunView({ run, events, canAct, onChange }: {
   const results = new Map<string, RunEvent>();
   const shield = new Map<string, ShieldVerdict>();
   let requestVerdict: ShieldVerdict | null = null;
-  let toxic: { untrusted_sources: string[]; private_sources: string[]; sinks: string[] } | null = null;
+  let toxic: ToxicFlow | null = null;
   const alignment = new Map<string, { aligned: boolean; confidence: number; reason: string; failed: boolean }>();
   for (const e of events) {
-    if (e.type === "toxic_flow") toxic = e as unknown as NonNullable<typeof toxic>;
+    if (e.type === "toxic_flow") toxic = e as unknown as ToxicFlow;
     if (e.type === "alignment" && e.step) alignment.set(e.step, e.result as { aligned: boolean; confidence: number; reason: string; failed: boolean });
     if (e.type === "shield") {
       const v = e.verdict as ShieldVerdict;
@@ -170,6 +170,12 @@ function ShieldNote({ verdict, what }: { verdict: ShieldVerdict; what: string })
       {verdict.escalated && <span className="muted small"> · judged by the stage-2 model</span>}
     </div>
   );
+}
+
+interface ToxicFlow {
+  untrusted_sources: string[];
+  private_sources: string[];
+  sinks: string[];
 }
 
 /** Recomputes the run's hash-chained event log on the server: edited or deleted events show here. */
