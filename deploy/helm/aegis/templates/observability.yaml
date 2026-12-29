@@ -45,6 +45,7 @@ spec:
             and aegis:http_error_ratio:rate5m > (14.4 * {{ $budget }})
           labels: { severity: page }
           annotations:
+            runbook_url: "{{ $.Values.prometheusRules.runbookBase }}#aegiserrorbudgetburnfast"
             summary: "Aegis is burning its {{ mulf $slo 100 }}% availability budget 14x too fast"
             description: "5xx ratio {{`{{ $value | humanizePercentage }}`}} over 1h. At this rate the 30-day budget is gone in about 2 days."
         - alert: AegisErrorBudgetBurnSlow
@@ -53,24 +54,28 @@ spec:
             and aegis:http_error_ratio:rate30m > (6 * {{ $budget }})
           labels: { severity: ticket }
           annotations:
+            runbook_url: "{{ $.Values.prometheusRules.runbookBase }}#aegiserrorbudgetburnslow"
             summary: "Aegis is burning its availability budget 6x too fast"
         - alert: AegisQueueBacklog
           expr: max(aegis_queue{state="oldest_queued_s"}) > {{ .Values.prometheusRules.maxQueueWaitSeconds }}
           for: 5m
           labels: { severity: page }
           annotations:
+            runbook_url: "{{ $.Values.prometheusRules.runbookBase }}#aegisqueuebacklog"
             summary: "Runs wait more than {{ .Values.prometheusRules.maxQueueWaitSeconds }}s for a worker"
             description: "Oldest queued run: {{`{{ $value | humanizeDuration }}`}}. Check worker scaling (KEDA), the LLM provider and the database."
         - alert: AegisRunTakeovers
           expr: sum(increase(aegis_lease_takeovers_total[15m])) > 5
           labels: { severity: ticket }
           annotations:
+            runbook_url: "{{ $.Values.prometheusRules.runbookBase }}#aegisruntakeovers"
             summary: "Engine pods are dying mid-run (runs taken over after lease expiry)"
             description: "{{`{{ $value }}`}} takeovers in 15 min. Look for OOM kills, node drains or probe failures."
         - alert: AegisLeaseConflicts
           expr: sum(increase(aegis_leases_lost_total[15m])) > 0
           labels: { severity: ticket }
           annotations:
+            runbook_url: "{{ $.Values.prometheusRules.runbookBase }}#aegisleaseconflicts"
             summary: "A pod lost a run it was still driving (stalled longer than the lease)"
             description: "Usually CPU starvation or long GC pauses; raise config.leaseSeconds or the CPU request."
         - alert: AegisRateLimitDegraded
@@ -78,18 +83,41 @@ spec:
           for: 5m
           labels: { severity: ticket }
           annotations:
+            runbook_url: "{{ $.Values.prometheusRules.runbookBase }}#aegisratelimitdegraded"
             summary: "Redis is unreachable: rate limits are per pod (looser) until it is back"
         - alert: AegisAttackCampaign
           expr: sum(rate(aegis_policy_decisions_total{action="deny"}[10m])) * 600 > {{ .Values.prometheusRules.attackDenialsPer10m }}
           labels: { severity: security }
           annotations:
+            runbook_url: "{{ $.Values.prometheusRules.runbookBase }}#aegisattackcampaign"
             summary: "Unusual number of blocked tool calls: likely an injection campaign"
             description: "{{`{{ $value }}`}} denials in 10 min. Aegis is blocking them; find the source documents or senders (dashboard: blocks by rule)."
+        - alert: AegisShieldDetections
+          expr: sum(rate(aegis_shield_verdicts_total{action!="allow"}[10m])) * 600 > {{ .Values.prometheusRules.shieldFlagsPer10m }}
+          labels: { severity: security }
+          annotations:
+            runbook_url: "{{ $.Values.prometheusRules.runbookBase }}#aegisshielddetections"
+            summary: "The shield is flagging an unusual amount of content or requests"
+            description: "{{`{{ $value }}`}} flagged or blocked values in 10 min. Content is tainted, not lost; find the source (dashboard: shield verdicts by category)."
+        - alert: AegisToolHeld
+          expr: sum(increase(aegis_tools_held_total[15m])) > 0
+          labels: { severity: security }
+          annotations:
+            runbook_url: "{{ $.Values.prometheusRules.runbookBase }}#aegistoolheld"
+            summary: "A tool was held: its description looks poisoned or it changed since it was approved"
+            description: "Runs that need it are denied until an admin reviews it (console: Posture)."
+        - alert: AegisMonitoredRuleWouldBlock
+          expr: sum(increase(aegis_policy_monitored_total{action!="allow"}[10m])) > {{ .Values.prometheusRules.policyMonitoredPer10m }}
+          labels: { severity: warning }
+          annotations:
+            runbook_url: "{{ $.Values.prometheusRules.runbookBase }}#aegismonitoredrulewouldblock"
+            summary: "A rule in monitor mode would be blocking a lot of traffic if it were enforced"
         - alert: AegisPolicyDivergence
           expr: count(count by (digest) (aegis_policy_info)) > 1
           for: 5m
           labels: { severity: page }
           annotations:
+            runbook_url: "{{ $.Values.prometheusRules.runbookBase }}#aegispolicydivergence"
             summary: "Engine replicas enforce different security policies"
             description: "{{`{{ $value }}`}} policy versions are live. A reload or ConfigMap update did not reach every pod."
         - alert: AegisLLMProviderFailing
@@ -98,6 +126,7 @@ spec:
           for: 10m
           labels: { severity: page }
           annotations:
+            runbook_url: "{{ $.Values.prometheusRules.runbookBase }}#aegisllmproviderfailing"
             summary: "More than 20% of runs fail: check the model providers and the fallback chain"
 {{- end }}
 {{- if .Values.grafanaDashboard.enabled }}

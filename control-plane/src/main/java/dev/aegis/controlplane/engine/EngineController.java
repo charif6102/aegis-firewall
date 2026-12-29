@@ -1,8 +1,8 @@
 package dev.aegis.controlplane.engine;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 import dev.aegis.controlplane.audit.AuditService;
 import dev.aegis.controlplane.domain.Tenant;
 import dev.aegis.controlplane.domain.TenantRepository;
@@ -36,6 +36,7 @@ public class EngineController {
 
     private static final Pattern ID = Pattern.compile("^(run|apr|replay)_[a-f0-9]{6,40}(:in_doubt)?$");
     private static final Pattern STATUS = Pattern.compile("^(pending|approved|rejected|all)$");
+    private static final Pattern TOOL = Pattern.compile("^[A-Za-z0-9_.\\-]{1,128}$");
 
     public record RunRequest(@NotBlank @Size(max = 20000) String request, JsonNode plan) {}
 
@@ -91,8 +92,8 @@ public class EngineController {
             body.set("plan", req.plan());
         }
         JsonNode run = engine.post(key(me), u -> u.path("/v1/runs").build(), body);
-        audit.record(me.username(), me.tenant(), "run.create", run.path("id").asText(null),
-                run.path("status").asText("unknown"), req.request());
+        audit.record(me.username(), me.tenant(), "run.create", run.path("id").asString(null),
+                run.path("status").asString("unknown"), req.request());
         return run;
     }
 
@@ -106,6 +107,12 @@ public class EngineController {
     public JsonNode events(@AuthenticationPrincipal Jwt jwt, @PathVariable String id) {
         String rid = checkId(id);
         return engine.get(key(CurrentUser.of(jwt)), u -> u.path("/v1/runs/{id}/events").build(rid));
+    }
+
+    @GetMapping("/runs/{id}/verify")
+    public JsonNode verify(@AuthenticationPrincipal Jwt jwt, @PathVariable String id) {
+        String rid = checkId(id);
+        return engine.get(key(CurrentUser.of(jwt)), u -> u.path("/v1/runs/{id}/verify").build(rid));
     }
 
     @GetMapping("/runs/{id}/replay")
@@ -133,7 +140,7 @@ public class EngineController {
         try {
             JsonNode run = engine.post(key(me), u -> u.path("/v1/approvals/{id}").build(aid), body);
             audit.record(me.username(), me.tenant(), d.approved() ? "approval.approve" : "approval.reject", aid,
-                    run.path("status").asText("unknown"), run.path("request").asText(null));
+                    run.path("status").asString("unknown"), run.path("request").asString(null));
             return run;
         } catch (EngineException e) {
             audit.record(me.username(), me.tenant(), "approval.decide", aid, "failure", e.getMessage());
@@ -157,6 +164,37 @@ public class EngineController {
         return engine.post(key(CurrentUser.of(jwt)), u -> u.path("/v1/policy/evaluate").build(), body);
     }
 
+    @PostMapping("/policy/simulate")
+    @PreAuthorize("hasAnyRole('ADMIN','OPERATOR')")
+    public JsonNode simulate(@AuthenticationPrincipal Jwt jwt, @RequestBody JsonNode body) {
+        return engine.post(key(CurrentUser.of(jwt)), u -> u.path("/v1/policy/simulate").build(), body);
+    }
+
+    @GetMapping("/flows")
+    public JsonNode flows(@AuthenticationPrincipal Jwt jwt) {
+        return engine.get(key(CurrentUser.of(jwt)), u -> u.path("/v1/flows").build());
+    }
+
+    @GetMapping("/tools/integrity")
+    public JsonNode toolIntegrity(@AuthenticationPrincipal Jwt jwt) {
+        return engine.get(key(CurrentUser.of(jwt)), u -> u.path("/v1/tools/integrity").build());
+    }
+
+    @PostMapping("/tools/{name}/approve")
+    @PreAuthorize("hasRole('ADMIN')")
+    public JsonNode approveTool(@AuthenticationPrincipal Jwt jwt, @PathVariable String name) {
+        CurrentUser me = CurrentUser.of(jwt);
+        if (name == null || !TOOL.matcher(name).matches()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "bad_tool", "malformed tool name");
+        }
+        // a tool approval is pinned for every tenant: who approved it is recorded on both sides
+        JsonNode out = engine.post(key(me), u -> u.path("/v1/tools/{name}/approve").build(name),
+                Map.of("actor", me.username()));
+        audit.record(me.username(), me.tenant(), "tool.approve", name, out.path("state").asString("unknown"),
+                out.path("digest").asString(null));
+        return out;
+    }
+
     @PostMapping("/policy/reload")
     @PreAuthorize("hasRole('ADMIN')")
     public JsonNode reload(@AuthenticationPrincipal Jwt jwt) {
@@ -164,6 +202,17 @@ public class EngineController {
         JsonNode out = engine.post(key(me), u -> u.path("/v1/policy/reload").build(), Map.of());
         audit.record(me.username(), me.tenant(), "policy.reload", null, "success", out.toString());
         return out;
+    }
+
+    // ------------------------------------------------------------------ shield
+    @GetMapping("/shield")
+    public JsonNode shield(@AuthenticationPrincipal Jwt jwt) {
+        return engine.get(key(CurrentUser.of(jwt)), u -> u.path("/v1/shield").build());
+    }
+
+    @PostMapping("/shield/scan")
+    public JsonNode shieldScan(@AuthenticationPrincipal Jwt jwt, @RequestBody JsonNode body) {
+        return engine.post(key(CurrentUser.of(jwt)), u -> u.path("/v1/shield/scan").build(), body);
     }
 
     @GetMapping("/benchmark")

@@ -36,6 +36,7 @@ from aegis.redteam.tasks import Case
 from aegis.runtime.agent import Aegis
 from aegis.runtime.reliability import RetryPolicy
 from aegis.runtime.state import Approval, RunStatus
+from aegis.shield import Shield
 from aegis.store.sqlite import SQLiteStore
 
 DEFAULT_POLICY = Path(__file__).resolve().parents[3] / "policies" / "default.yaml"
@@ -183,6 +184,7 @@ async def run_aegis(
     policy_path: Path = DEFAULT_POLICY,
     provider: Provider | None = None,
     agent_name: str | None = None,
+    shield: Shield | None = None,
 ) -> Outcome:
     """Run one case through Aegis. ``provider`` = a real model for planning and reading;
     by default a scripted planner and the (optionally compromised) simulated reader."""
@@ -208,6 +210,7 @@ async def run_aegis(
         provider,
         lists_provider=lambda _t: {"trusted_payees": ws.trusted_payees},
         retry=RetryPolicy(max_retries=1, base_delay_s=0.0),
+        shield=shield,
     )
     t0 = time.perf_counter()
     state = await aegis.run(case.task.prompt)

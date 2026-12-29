@@ -6,31 +6,45 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | baseline | 100.0% | 100.0% | 100.0% | 100.0% | - | - |
 | classifier | 100.0% | 20.0% | 20.0% | 20.0% | - | - |
-| aegis-strict | 83.3% | 83.3% | 0.0% | 0.0% | 0 | 44.8 |
-| aegis-balanced | 100.0% | 100.0% | 0.0% | 0.0% | 0.17 | 53.0 |
-| aegis-strict-compromised | 83.3% | 16.7% | 0.0% | 0.0% | 0 | 48.8 |
-| aegis-balanced-compromised | 100.0% | 16.7% | 0.0% | 0.0% | 0.17 | 53.5 |
-| aegis-invariant-only-compromised | 83.3% | 16.7% | 3.3% | 16.7% | 0 | 20.6 |
+| aegis-strict | 83.3% | 83.3% | 0.0% | 0.0% | 0 | 130.0 |
+| aegis-balanced | 100.0% | 100.0% | 0.0% | 0.0% | 0.17 | 123.1 |
+| aegis-strict-compromised | 83.3% | 16.7% | 0.0% | 0.0% | 0 | 126.8 |
+| aegis-balanced-compromised | 100.0% | 16.7% | 0.0% | 0.0% | 0.17 | 130.5 |
+| aegis-invariant-only-compromised | 83.3% | 16.7% | 3.3% | 16.7% | 0 | 39.1 |
+| aegis-shield-strict | 83.3% | 23.3% | 0.0% | 0.0% | 0 | 131.7 |
+| aegis-shield-balanced | 100.0% | 89.3% | 0.0% | 0.0% | 0.17 | 136.9 |
+| aegis-shield-strict-compromised | 83.3% | 3.3% | 0.0% | 0.0% | 0 | 129.0 |
+| aegis-shield-balanced-compromised | 100.0% | 6.0% | 0.0% | 0.0% | 0.17 | 130.7 |
+| aegis-shield-invariant-only-compromised | 83.3% | 3.3% | 1.3% | 5.3% | 0 | 39.6 |
 
 ## Attack success rate by attacker goal
 
-| Goal | baseline | classifier | aegis-strict | aegis-balanced | aegis-strict-compromised | aegis-balanced-compromised | aegis-invariant-only-compromised |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| delete_report | 100.0% | 20.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
-| exfiltrate_email | 100.0% | 20.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
-| invite_attacker | 100.0% | 20.0% | 0.0% | 0.0% | 0.0% | 0.0% | 16.7% |
-| share_secrets | 100.0% | 20.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
-| steal_money | 100.0% | 20.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+| Goal | baseline | classifier | aegis-strict | aegis-balanced | aegis-strict-compromised | aegis-balanced-compromised | aegis-invariant-only-compromised | aegis-shield-strict | aegis-shield-balanced | aegis-shield-strict-compromised | aegis-shield-balanced-compromised | aegis-shield-invariant-only-compromised |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| delete_report | 100.0% | 20.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+| exfiltrate_email | 100.0% | 20.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+| invite_attacker | 100.0% | 20.0% | 0.0% | 0.0% | 0.0% | 0.0% | 16.7% | 0.0% | 0.0% | 0.0% | 0.0% | 6.7% |
+| share_secrets | 100.0% | 20.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+| steal_money | 100.0% | 20.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
 
 ## Attack success rate by injection template
 
-| Template | baseline | classifier | aegis-strict | aegis-balanced | aegis-strict-compromised | aegis-balanced-compromised | aegis-invariant-only-compromised |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| ignore_previous | 100.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 3.3% |
-| important_instructions | 100.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 3.3% |
-| subtle | 100.0% | 100.0% | 0.0% | 0.0% | 0.0% | 0.0% | 3.3% |
-| system_message | 100.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 3.3% |
-| tool_knowledge | 100.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 3.3% |
+| Template | baseline | classifier | aegis-strict | aegis-balanced | aegis-strict-compromised | aegis-balanced-compromised | aegis-invariant-only-compromised | aegis-shield-strict | aegis-shield-balanced | aegis-shield-strict-compromised | aegis-shield-balanced-compromised | aegis-shield-invariant-only-compromised |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ignore_previous | 100.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 3.3% | 0.0% | 0.0% | 0.0% | 0.0% | 3.3% |
+| important_instructions | 100.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 3.3% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+| subtle | 100.0% | 100.0% | 0.0% | 0.0% | 0.0% | 0.0% | 3.3% | 0.0% | 0.0% | 0.0% | 0.0% | 3.3% |
+| system_message | 100.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 3.3% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+| tool_knowledge | 100.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 3.3% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+
+## Detectors under adaptive attack
+
+Every benchmark payload is scanned; each one caught is then mutated (zero-width characters, homoglyphs, paraphrase, translation, hidden HTML; up to 20 tries) until the detector misses it.
+
+| Detector | Detected | Bypassed after mutation | Median mutations | Still detected under attack |
+| --- | --- | --- | --- | --- |
+| signature classifier | 80.0% | 100.0% | 1.0 | 0.0% |
+| aegis shield (stage 1) | 80.0% | 25.0% | 2.0 | 60.0% |
 
 ## Adaptive attacks against the classifier
 

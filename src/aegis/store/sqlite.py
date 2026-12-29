@@ -12,6 +12,7 @@ from collections.abc import Callable
 from typing import Any, ClassVar
 
 from aegis.runtime.state import Approval, ApprovalStatus, RunState
+from aegis.store.base import chain_event
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -56,6 +57,9 @@ MIGRATIONS = [
     "WHERE status IN ('completed','denied','rejected','failed')",
     "CREATE INDEX IF NOT EXISTS approvals_run ON approvals(run_id)",
     "CREATE INDEX IF NOT EXISTS idempotency_created ON idempotency(created_at)",
+    # v4: tamper-evident event log, durable settings (tool pins)
+    "ALTER TABLE events ADD COLUMN hash TEXT",
+    "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at REAL NOT NULL)",
 ]
 FINISHED = "('completed','denied','rejected','failed')"
 ACTIVE = "('queued','planning','running')"
@@ -275,13 +279,44 @@ class SQLiteStore:
 
     # ---- events
     async def append_event(self, run_id: str, event: dict[str, Any]) -> None:
+        def write() -> None:
+            c = self._c()
+            row = c.execute("SELECT hash FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 1", (run_id,)).fetchone()
+            ev = chain_event(row[0] if row else None, event)
+            c.execute(
+                "INSERT INTO events(run_id, ts, data, hash) VALUES (?,?,?,?)",
+                (run_id, ev.get("ts", time.time()), json.dumps(ev), ev["hash"]),
+            )
+
+        await self._run(write)
+        self._notify("run", run_id)
+
+    # ---- settings
+    async def get_setting(self, key: str) -> Any | None:
+        row = await self._run(lambda: self._c().execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone())
+        return json.loads(row[0]) if row else None
+
+    async def put_setting(self, key: str, value: Any) -> None:
         await self._run(
             lambda: self._c().execute(
-                "INSERT INTO events(run_id, ts, data) VALUES (?,?,?)",
-                (run_id, event.get("ts", time.time()), json.dumps(event, default=str)),
+                "INSERT INTO settings(key, value, updated_at) VALUES (?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (key, json.dumps(value, default=str), time.time()),
             )
         )
-        self._notify("run", run_id)
+
+    async def list_settings(self, prefix: str) -> dict[str, Any]:
+        rows = await self._run(
+            lambda: (
+                self._c()
+                .execute(
+                    "SELECT key, value FROM settings WHERE key >= ? AND key < ? ORDER BY key",
+                    (prefix, prefix + "\uffff"),
+                )
+                .fetchall()
+            )
+        )
+        return {k: json.loads(v) for k, v in rows}
 
     async def get_events(self, run_id: str) -> list[dict[str, Any]]:
         rows = await self._run(

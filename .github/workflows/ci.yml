@@ -16,6 +16,7 @@ concurrency:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -27,6 +28,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       matrix:
         python: ["3.12", "3.13"]
@@ -57,6 +59,7 @@ jobs:
 
   benchmark:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -71,6 +74,7 @@ jobs:
   control-plane:
     # Spring Boot 3.5 / Java 21: unit + MockMvc integration tests against a fake engine
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults: { run: { working-directory: control-plane } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -81,6 +85,7 @@ jobs:
   web:
     # Node.js BFF (tests + typecheck) and the React app (typecheck + Vite build)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     services:
       valkey:
         image: valkey/valkey:8-alpine
@@ -103,6 +108,7 @@ jobs:
 
   security:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -112,6 +118,7 @@ jobs:
 
   helm:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e  # v5.1.0
@@ -142,6 +149,7 @@ jobs:
     # Air-gapped image build + real Kubernetes (k3s) + Helm install + end-to-end checks.
     needs: [lint, test]
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -157,7 +165,9 @@ jobs:
         run: |
           curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="--disable traefik --write-kubeconfig-mode 644" sh -
           echo "KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> "$GITHUB_ENV"
-          until kubectl get nodes | grep -q " Ready"; do sleep 2; done
+          export KUBECONFIG=/etc/rancher/k3s/k3s.yaml   # GITHUB_ENV only applies to later steps
+          timeout 180 bash -c 'until kubectl get nodes 2>/dev/null | grep -q " Ready"; do sleep 2; done'
+          kubectl get nodes
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e  # v5.1.0
       - name: Install the chart
         run: |
@@ -189,6 +199,7 @@ jobs:
   image:
     needs: [lint, test, benchmark]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
@@ -243,10 +254,12 @@ jobs:
     # Control plane and web console: build, scan, and publish next to the engine image
     needs: [control-plane, web]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
     strategy:
+      fail-fast: false   # a finding in one image must not hide the other's scan
       matrix:
         app: [control-plane, web]
     steps:

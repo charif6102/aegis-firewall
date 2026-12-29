@@ -135,6 +135,11 @@ async def replay(
     state = RunState(id=new_id("replay"), request=fixture.request, plan=Plan.model_validate(fixture.plan))
     state = await interp.start(state)
     while state.status is RunStatus.AWAITING_APPROVAL and auto_approve and state.pending_approval:
+        # a recorded run that is still waiting at this approval (or was rejected there) has no results
+        # beyond it: going on would "diverge" on outputs that were never recorded
+        so_far = sum(1 for e in await store.get_events(state.id) if e["type"] == "policy")
+        if so_far >= len(fixture.decisions):
+            break
         state = await interp.resolve_approval(state.pending_approval, True, "replay")
     events = await store.get_events(state.id)
     await store.close()

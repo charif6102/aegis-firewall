@@ -1,11 +1,13 @@
 # Aegis default policy pack.
 # Strictest matching rule wins: deny > approve > allow.
-# The built-in invariant (untrusted data in a tool's sensitive args) always runs first.
+# Built-in invariants run first: untrusted data in a tool's sensitive args, and content the shield
+# flagged as an attack flowing into outbound args (worm containment).
 version: 1
 name: default
 
 invariants:
   untrusted_sensitive: deny     # set to "approve" to route to a human instead
+  flagged_outbound: approve     # deny | approve | off
 
 lists:
   company_domains: ["example.com"]
@@ -45,4 +47,11 @@ rules:
     description: Destructive actions on whole folders are never automated.
     match: { effect: [destructive] }
     when: { arg_matches: { arg: path, pattern: "(^/$|\\*|/$)" } }
+    action: deny
+
+  # --- Aegis Shield (constitution-driven classifiers) -------------------------------------
+  - id: shield-dlp-secrets
+    description: Credentials (API keys, tokens, private keys, passwords) never leave through a tool.
+    match: { effect: [external] }
+    when: { secrets_in: any }
     action: deny

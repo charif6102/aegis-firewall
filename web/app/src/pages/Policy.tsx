@@ -1,7 +1,69 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import { Badge, Card, ErrorNote, useData } from "../components/ui";
-import type { Decision, PolicyDoc, Tool } from "../types";
+import type { Decision, PolicyDoc, SimulationReport, Tool } from "../types";
+
+const EXAMPLE_POLICY = `version: 1
+rules:
+  - id: cap-payments
+    match: { effect: [financial] }
+    when: { sum_gt: { arg: amount, value: 2000 } }
+    action: approve
+`;
+
+/** Replay recent runs against a candidate policy before deploying it. */
+function Simulator() {
+  const [text, setText] = useState(EXAMPLE_POLICY);
+  const [rep, setRep] = useState<SimulationReport | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  async function go() {
+    setError(null);
+    try {
+      setRep(await api.post<SimulationReport>("/api/policy/simulate", { policy: text, runs: 200 }));
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
+  return (
+    <Card title="Simulate a policy change" className="section-gap">
+      <p className="muted small">
+        Paste a candidate policy. Every tool call from your last 200 runs is re-decided with its recorded arguments and
+        their provenance, so you see what would now be blocked, sent to a person or let through, before you deploy it.
+        Rules can also ship with <code>mode: monitor</code> to watch real traffic without enforcing.
+      </p>
+      <label className="field"><span>Candidate policy (YAML)</span>
+        <textarea rows={8} className="mono" value={text} onChange={(e) => setText(e.target.value)} />
+      </label>
+      <button className="btn primary" onClick={() => void go()}>Simulate</button>
+      <ErrorNote error={error} />
+      {rep && (
+        <div className="section-gap">
+          <div className="row">
+            <b>{rep.evaluated}</b>&nbsp;calls from {rep.runs} runs ·&nbsp;
+            <Badge kind="deny">{rep.stricter} stricter</Badge>&nbsp;<Badge kind="allow">{rep.looser} looser</Badge>&nbsp;
+            <span className="muted">{rep.unchanged} unchanged{rep.skipped ? `, ${rep.skipped} skipped` : ""}</span>
+          </div>
+          {rep.lint.map((l) => <div key={l} className="warn-box small">{l}</div>)}
+          {rep.changes.length > 0 && (
+            <table className="section-gap">
+              <thead><tr><th>Run</th><th>Tool</th><th>Before → after</th><th>Because</th></tr></thead>
+              <tbody>
+                {rep.changes.map((c, i) => (
+                  <tr key={i}>
+                    <td className="mono small">{c.run_id}</td>
+                    <td><code>{c.tool}</code></td>
+                    <td><Badge kind={c.before} /> → <Badge kind={c.after} /></td>
+                    <td className="small mono">{c.because.join(", ") || "-"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+    </Card>
+  );
+}
 
 function describeWhen(when: Record<string, unknown>): string {
   const parts = Object.entries(when).filter(([, v]) => v !== null && v !== undefined).map(([k, v]) => {
@@ -66,6 +128,10 @@ export function Policy({ isAdmin }: { isAdmin: boolean }) {
                 <b>Built-in invariant</b> · untrusted data in a tool&apos;s sensitive arguments →{" "}
                 <Badge kind={doc.invariants.untrusted_sensitive}>{doc.invariants.untrusted_sensitive}</Badge>
               </div>
+              <div className="invariant">
+                <b>Built-in invariant</b> · content the shield flagged as an attack in a tool&apos;s outbound arguments →{" "}
+                <Badge kind={doc.invariants.flagged_outbound ?? "approve"}>{doc.invariants.flagged_outbound ?? "approve"}</Badge>
+              </div>
               <table className="section-gap">
                 <thead><tr><th>Rule</th><th>Applies to</th><th>When</th><th>Action</th></tr></thead>
                 <tbody>
@@ -114,6 +180,7 @@ export function Policy({ isAdmin }: { isAdmin: boolean }) {
           )}
         </Card>
       </div>
+      <Simulator />
     </>
   );
 }

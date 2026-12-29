@@ -51,6 +51,11 @@ export function TrustChip({ label }: { label: LabelInfo }) {
         {trusted ? "trusted" : "untrusted"}
       </span>
       {label.sensitivity === "private" && <span className="chip private">private</span>}
+      {(label.flags ?? []).map((f) => (
+        <span key={f} className="chip flagged" title="the shield found this in the value or its sources">
+          ⚑ {f.replace(/_/g, " ")}
+        </span>
+      ))}
     </>
   );
 }

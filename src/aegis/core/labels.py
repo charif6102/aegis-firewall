@@ -32,10 +32,13 @@ class Label:
 
     ``sources`` are strings such as ``"user"``, ``"tool:read_inbox"`` or
     ``"quarantine:s2"``. A value is trusted only if *every* source is trusted.
+    ``flags`` are what the shield found in the value or anything it was derived from
+    (``"prompt_injection"``, ``"exfiltration"``...). Like sources, they only grow.
     """
 
     sources: frozenset[str] = field(default_factory=lambda: frozenset({"user"}))
     sensitivity: Sensitivity = Sensitivity.PUBLIC
+    flags: frozenset[str] = frozenset()
 
     @property
     def trust(self) -> Trust:
@@ -56,7 +59,10 @@ class Label:
         sens = (
             Sensitivity.PRIVATE if Sensitivity.PRIVATE in (self.sensitivity, other.sensitivity) else Sensitivity.PUBLIC
         )
-        return Label(self.sources | other.sources, sens)
+        return Label(self.sources | other.sources, sens, self.flags | other.flags)
+
+    def flagged(self, *flags: str) -> Label:
+        return Label(self.sources, self.sensitivity, self.flags | frozenset(flags))
 
     @staticmethod
     def join_all(labels: Iterable[Label]) -> Label:
@@ -66,15 +72,18 @@ class Label:
         return out if out is not None else Label()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "sources": sorted(self.sources),
             "sensitivity": self.sensitivity.value,
             "trust": self.trust.value,
         }
+        if self.flags:  # absent when empty, so checkpoints written before flags existed stay identical
+            d["flags"] = sorted(self.flags)
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Label:
-        return cls(frozenset(d["sources"]), Sensitivity(d.get("sensitivity", "public")))
+        return cls(frozenset(d["sources"]), Sensitivity(d.get("sensitivity", "public")), frozenset(d.get("flags", ())))
 
 
 USER = Label(frozenset({"user"}))

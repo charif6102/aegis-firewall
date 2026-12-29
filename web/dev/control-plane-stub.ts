@@ -100,7 +100,8 @@ createServer(async (req, res) => {
 
     // engine routes, mirroring the Spring Boot EngineController
     const writeRoles: Role[] = ["ADMIN", "OPERATOR"];
-    const idMatch = p.match(/^\/api\/(runs|approvals)\/([^/]+)(\/events|\/replay)?$/);
+    const idMatch = p.match(/^\/api\/(runs|approvals)\/([^/]+)(\/events|\/replay|\/verify)?$/);
+    const toolApprove = p.match(/^\/api\/tools\/([A-Za-z0-9_.-]{1,128})\/approve$/);
     if (idMatch && !ID.test(idMatch[2])) return err(res, 400, "bad_id", "malformed id");
     let out: { status: number; data: unknown } | undefined;
     if (p === "/api/runs" && m === "POST") {
@@ -120,7 +121,16 @@ createServer(async (req, res) => {
       record(me.username, p.split("/").slice(2).join("."), null, "success");
     } else if (p === "/api/policy/evaluate" && m === "POST") {
       out = await engine("POST", "/v1/policy/evaluate", await body(req));
-    } else if (m === "GET" && /^\/api\/(runs|approvals|tools|policy|benchmark|demo\/state|demo\/catalog)/.test(p)) {
+    } else if (p === "/api/shield/scan" && m === "POST") {
+      out = await engine("POST", "/v1/shield/scan", await body(req));
+    } else if (p === "/api/policy/simulate" && m === "POST") {
+      if (!can(...writeRoles)) return forbid();
+      out = await engine("POST", "/v1/policy/simulate", await body(req));
+    } else if (toolApprove && m === "POST") {
+      if (!can("ADMIN")) return forbid();
+      out = await engine("POST", `/v1/tools/${toolApprove[1]}/approve`, { actor: me.username });
+      record(me.username, "tool.approve", toolApprove[1], (out.data as { state?: string }).state ?? "unknown");
+    } else if (m === "GET" && /^\/api\/(runs|approvals|tools|policy|benchmark|shield|flows|demo\/state|demo\/catalog)/.test(p)) {
       out = await engine("GET", p.replace(/^\/api\//, "/v1/") + url.search);
     }
     if (!out) return err(res, 404, "not_found", "not found");

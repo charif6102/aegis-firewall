@@ -171,4 +171,21 @@ def build_mcp_server(get_aegis: Any) -> Any:
         view: dict[str, Any] = state.public_view()
         return view
 
+    @server.tool(
+        description=(
+            "Scan text with the Aegis Shield before your agent reads it or sends it. side: 'content' for data an "
+            "agent reads (email, web page, file, tool output), 'request' for a user's request, 'output' for what an "
+            "agent is about to send. Returns action allow|flag|block with categories, scores and where they were found."
+        ),
+        annotations=ToolAnnotations(read_only_hint=True),
+    )
+    async def shield_scan(text: str, side: str = "content") -> dict[str, Any]:
+        aegis = get_aegis()
+        if aegis.shield is None:
+            raise ValueError("the shield is turned off on this engine")
+        if side not in ("content", "request", "output"):
+            raise ValueError("side must be content, request or output")
+        verdict: dict[str, Any] = (await aegis.shield.ascan(text[:200_000], side)).to_dict()
+        return verdict
+
     return server

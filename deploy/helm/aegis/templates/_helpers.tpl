@@ -98,6 +98,12 @@ topologySpreadConstraints:
 - { name: AEGIS_WORKER_CONCURRENCY, value: {{ .Values.config.workerConcurrency | quote }} }
 - { name: AEGIS_LEASE_SECONDS, value: {{ .Values.config.leaseSeconds | quote }} }
 - { name: AEGIS_RETENTION_DAYS, value: {{ .Values.config.retentionDays | quote }} }
+- { name: AEGIS_SHIELD, value: {{ .Values.config.shield | quote }} }
+- { name: AEGIS_SHIELD_JUDGE, value: {{ .Values.config.shieldJudge | quote }} }
+- { name: AEGIS_SHIELD_ESCALATE, value: {{ .Values.config.shieldEscalate | quote }} }
+- { name: AEGIS_TOOL_PINNING, value: {{ .Values.config.toolPinning | quote }} }
+- { name: AEGIS_REDACT_EVENTS, value: {{ .Values.config.redactEvents | quote }} }
+- { name: AEGIS_ALIGNMENT_JUDGE, value: {{ .Values.config.alignmentJudge | quote }} }
 - name: POD_NAME
   valueFrom: { fieldRef: { fieldPath: metadata.name } }
 {{- if .Values.config.otelEndpoint }}

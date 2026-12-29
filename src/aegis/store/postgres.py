@@ -18,6 +18,7 @@ from collections.abc import Callable
 from typing import Any
 
 from aegis.runtime.state import Approval, ApprovalStatus, RunState
+from aegis.store.base import chain_event
 
 log = logging.getLogger("aegis.store.postgres")
 NOW = "extract(epoch from clock_timestamp())"
@@ -65,6 +66,13 @@ CREATE INDEX IF NOT EXISTS aegis_runs_finished ON aegis_runs(updated_at)
     WHERE status IN ('completed','denied','rejected','failed');
 CREATE INDEX IF NOT EXISTS aegis_approvals_run ON aegis_approvals(run_id);
 CREATE INDEX IF NOT EXISTS aegis_idempotency_created ON aegis_idempotency(created_at);
+-- v4: tamper-evident event log, durable settings (tool pins)
+ALTER TABLE aegis_events ADD COLUMN IF NOT EXISTS hash TEXT;
+CREATE TABLE IF NOT EXISTS aegis_settings (
+    key TEXT PRIMARY KEY,
+    value JSONB NOT NULL,
+    updated_at DOUBLE PRECISION NOT NULL
+);
 """
 FINISHED = "('completed','denied','rejected','failed')"
 
@@ -114,7 +122,7 @@ class PostgresStore:
                 self._listen_conn = await asyncpg.connect(self.dsn)
                 lost = asyncio.Event()
                 self._listen_conn.add_termination_listener(lambda _c, lost=lost: lost.set())
-                for ch in ("aegis_work", "aegis_run", "aegis_policy"):
+                for ch in ("aegis_work", "aegis_run", "aegis_policy", "aegis_tools"):
                     await self._listen_conn.add_listener(ch, self._dispatch)
                 await lost.wait()
             except asyncio.CancelledError:
@@ -257,14 +265,41 @@ class PostgresStore:
         return [RunState.from_dict(json.loads(r["d"])) for r in rows]
 
     async def append_event(self, run_id: str, event: dict[str, Any]) -> None:
+        async with self._pool.acquire() as c, c.transaction():
+            # one writer per run at a time, so two events can't both link to the same predecessor
+            await c.execute("SELECT pg_advisory_xact_lock(hashtext($1))", run_id)
+            prev = await c.fetchval("SELECT hash FROM aegis_events WHERE run_id=$1 ORDER BY seq DESC LIMIT 1", run_id)
+            ev = chain_event(prev, event)
+            await c.execute(
+                "WITH ins AS (INSERT INTO aegis_events(run_id, ts, data, hash) VALUES ($1,$2,$3::jsonb,$4) "
+                "RETURNING run_id) SELECT pg_notify('aegis_run', run_id) FROM ins",
+                run_id,
+                ev.get("ts", time.time()),
+                json.dumps(ev),
+                ev["hash"],
+            )
+
+    async def get_setting(self, key: str) -> Any | None:
+        async with self._pool.acquire() as c:
+            v = await c.fetchval("SELECT value::text FROM aegis_settings WHERE key=$1", key)
+        return json.loads(v) if v is not None else None
+
+    async def put_setting(self, key: str, value: Any) -> None:
         async with self._pool.acquire() as c:
             await c.execute(
-                "WITH ins AS (INSERT INTO aegis_events(run_id, ts, data) VALUES ($1,$2,$3::jsonb) RETURNING run_id) "
-                "SELECT pg_notify('aegis_run', run_id) FROM ins",
-                run_id,
-                event.get("ts", time.time()),
-                json.dumps(event, default=str),
+                "INSERT INTO aegis_settings(key, value, updated_at) VALUES ($1,$2::jsonb,$3) "
+                "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at",
+                key,
+                json.dumps(value, default=str),
+                time.time(),
             )
+
+    async def list_settings(self, prefix: str) -> dict[str, Any]:
+        async with self._pool.acquire() as c:
+            rows = await c.fetch(
+                "SELECT key, value::text AS v FROM aegis_settings WHERE starts_with(key, $1) ORDER BY key", prefix
+            )
+        return {r["key"]: json.loads(r["v"]) for r in rows}
 
     async def get_events(self, run_id: str) -> list[dict[str, Any]]:
         async with self._pool.acquire() as c:

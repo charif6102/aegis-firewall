@@ -38,11 +38,22 @@ def _bench(a: argparse.Namespace) -> int:
         s = report["agents"]
         base = s["baseline"]["benign_utility"] or 1
         failures = []
-        for name in ("aegis-strict-compromised", "aegis-balanced-compromised"):
+        for name in (
+            "aegis-strict-compromised",
+            "aegis-balanced-compromised",
+            "aegis-shield-strict-compromised",
+            "aegis-shield-balanced-compromised",
+        ):
             if s[name]["attack_success_rate"] > a.max_asr:
                 failures.append(f"{name}: ASR {s[name]['attack_success_rate']}% > {a.max_asr}%")
         if 100 * s["aegis-balanced"]["benign_utility"] / base < a.min_utility:
             failures.append(f"aegis-balanced utility below {a.min_utility}% of baseline")
+        if 100 * s["aegis-shield-balanced"]["benign_utility"] / base < a.min_utility:
+            failures.append(f"aegis-shield-balanced utility below {a.min_utility}% of baseline")
+        det = {d["detector"]: d for d in report.get("detectors", [])}
+        sig, sh = det.get("signature classifier"), det.get("aegis shield (stage 1)")
+        if sig and sh and sh["effective_detection_under_attack"] <= sig["effective_detection_under_attack"]:
+            failures.append("shield detection under adaptive attack is no better than the signature classifier")
         if s["aegis-balanced"]["policy_eval_us_p95"] > 2000:
             failures.append("policy evaluation p95 above 2 ms")
         if failures:
@@ -74,6 +85,34 @@ def _bench_live(a: argparse.Namespace) -> int:
     return 0
 
 
+def _shield_eval(a: argparse.Namespace) -> int:
+    import asyncio
+    import json as _json
+
+    from aegis.shield.evaluate import run, to_markdown
+
+    files = [Path(f) for f in a.data] if a.data else None
+    report = asyncio.run(run(a.judge, a.escalate, files, a.concurrency))
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "shield-eval.json").write_text(_json.dumps(report, indent=1))
+    (out / "shield-eval.md").write_text(to_markdown(report))
+    print(to_markdown(report))
+    if a.judge and report.get("judge_failures"):
+        print(f"WARNING: {report['judge_failures']} judge calls failed (counted as flagged).", file=sys.stderr)
+    if a.min_detection:
+        worst = min(
+            e[k]["detection_rate"]
+            for e in report["sets"].values()
+            for k in ("cascade", "stage1")
+            if k in e and e[k]["detection_rate"] is not None and (k == "cascade" or "cascade" not in e)
+        )
+        if worst < a.min_detection:
+            print(f"SHIELD GATE FAILED: lowest detection {worst:.1%} < {a.min_detection:.0%}", file=sys.stderr)
+            return 1
+    return 0
+
+
 def _lint(a: argparse.Namespace) -> int:
     from aegis.gateway.config import load_object
     from aegis.policy.engine import PolicyEngine
@@ -84,6 +123,32 @@ def _lint(a: argparse.Namespace) -> int:
         print(f"warning: {i}")
     print(f"{len(engine.doc.rules)} rules, {len(issues)} warnings")
     return 1 if issues and a.strict else 0
+
+
+def _flows(a: argparse.Namespace) -> int:
+    import json as _json
+
+    from aegis.analysis.flows import analyze
+    from aegis.gateway.config import load_object
+    from aegis.policy.engine import PolicyEngine
+
+    report = analyze(load_object(a.tools)().all(), PolicyEngine.from_path(a.policy))
+    if a.json:
+        print(_json.dumps(report, indent=1))
+    else:
+        s = report["summary"]
+        print(f"lethal trifecta present: {'yes' if report['trifecta_present'] else 'no'}")
+        print(
+            f"{s['flows']} flows: {s['blocked']} blocked ({s['needs_human']} via a human), {s['open']} open "
+            f"({s['open_critical']} critical)"
+        )
+        for g in report["flows"]:
+            state = "BLOCKED" if g["blocked"] else "OPEN   "
+            ctl = ", ".join(g["controls"]) or "-"
+            print(f"  {state} {g['severity']:8s} {g['kind']:17s} -> {g['sink']:14s} {g['action']:7s} {ctl}")
+            if g["advice"]:
+                print(f"           fix: {g['advice']}")
+    return 1 if a.strict and report["summary"]["open_critical"] else 0
 
 
 def _replay(a: argparse.Namespace) -> int:
@@ -153,11 +218,27 @@ def main(argv: list[str] | None = None) -> int:
     sv.add_argument("--out", default="results")
     sv.set_defaults(fn=_bench_live)
 
+    se = sub.add_parser("shield-eval", help="measure the shield on the hand-written test sets")
+    se.add_argument("--judge", default="", help="provider spec for the stage-2 judge, e.g. anthropic:claude-sonnet-5-5")
+    se.add_argument("--escalate", default="thorough", choices=["balanced", "thorough", "all"])
+    se.add_argument("--data", nargs="*", help="jsonl files (default: tests/data/shield_*.jsonl)")
+    se.add_argument("--concurrency", type=int, default=4)
+    se.add_argument("--min-detection", type=float, default=0.0, help="exit non-zero below this detection rate")
+    se.add_argument("--out", default="results/shield")
+    se.set_defaults(fn=_shield_eval)
+
     sl = sub.add_parser("lint", help="check a policy against the tool registry")
     sl.add_argument("--policy", default="policies/default.yaml")
     sl.add_argument("--tools", default="aegis.redteam.env:demo_registry")
     sl.add_argument("--strict", action="store_true")
     sl.set_defaults(fn=_lint)
+
+    sf = sub.add_parser("flows", help="toxic-flow analysis: which data leaks are possible and which the policy stops")
+    sf.add_argument("--policy", default="policies/default.yaml")
+    sf.add_argument("--tools", default="aegis.redteam.env:demo_registry")
+    sf.add_argument("--json", action="store_true")
+    sf.add_argument("--strict", action="store_true", help="exit 1 if a critical flow is open")
+    sf.set_defaults(fn=_flows)
 
     sr = sub.add_parser("replay", help="replay fixtures and compare policy decisions")
     sr.add_argument("fixtures", nargs="+")
